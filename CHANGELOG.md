@@ -6,7 +6,12 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo. O 
 
 ### Adicionado
 
+- Suporte ao template Ubuntu 20.04 LTS (Focal Fossa), com VMID configurável `9013`, comando `ubuntu-2004` e inclusão nos fluxos Linux/all.
 - Exemplos sem segredos de `cloudbase-init.conf` e `cloudbase-init-unattend.conf` para o ConfigDrive do Proxmox, validados no Windows Server 2019 da VM 9012 antes do Sysprep.
+
+### Segurança
+
+- A imagem Ubuntu 20.04 é validada contra o manifesto `SHA256SUMS` baixado novamente por HTTPS, inclusive quando está em cache, antes de qualquer `qm create`; não há validação GPG automática.
 
 ### Corrigido
 

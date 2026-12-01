@@ -16,6 +16,7 @@ O script orquestra o download, configuração de hardware, injeção de credenci
 
 | Sistema Operacional | VMID Padrão | Método de Automação | Formato da Imagem |
 |---------------------|-------------|---------------------|-------------------|
+| Ubuntu 20.04 LTS    | 9013        | Cloud-Init          | .img (qcow2)      |
 | Ubuntu 24.04 LTS    | 9001        | Cloud-Init          | .img (qcow2)      |
 | Ubuntu 26.04 LTS    | 9009        | Cloud-Init          | .img (qcow2)      |
 | Debian 12           | 9002        | Cloud-Init          | .qcow2            |
@@ -100,6 +101,12 @@ Para criar um template específico (exemplo: apenas Ubuntu 24.04):
 ./proxmox-templates.sh ubuntu-2404
 ```
 
+Para Ubuntu 20.04/Focal, com verificação SHA-256 antes da criação:
+
+```bash
+./proxmox-templates.sh ubuntu-2004
+```
+
 ### 4. Executar a Criação de Templates Windows Server
 
 A criação de templates Windows é um processo **semi-automatizado**, pois a Microsoft não fornece imagens Cloud prontas. O script automatiza grande parte do processo gerando um arquivo `autounattend.xml` [4].
@@ -175,6 +182,7 @@ Este projeto inclui um workflow do GitHub Actions (`.github/workflows/shellcheck
 
 | Documento | Descrição |
 |-----------|----------|
+| [docs/UBUNTU-2004-TEMPLATE.md](docs/UBUNTU-2004-TEMPLATE.md) | Guia do template Ubuntu 20.04, checksum, Cloud-Init e clonagem |
 | [docs/WINDOWS-TEMPLATES.md](docs/WINDOWS-TEMPLATES.md) | Guia completo para criação de templates Windows Server (Cloudbase-Init, Sysprep, troubleshooting) |
 | [docs/TESTING_GUIDE.md](docs/TESTING_GUIDE.md) | Guia de pré-flight, homologação, clone e validação segura antes do deploy |
 

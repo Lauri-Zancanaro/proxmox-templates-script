@@ -8,6 +8,7 @@
 # Compatibilidade: Proxmox VE 8.x e 9.x
 #
 # Distribuições suportadas:
+#   - Ubuntu 20.04 LTS (Focal Fossa)
 #   - Ubuntu 24.04 LTS (Noble Numbat)
 #   - Ubuntu 26.04 LTS (Resolute Raccoon)
 #   - Debian 12 (Bookworm)
@@ -32,13 +33,75 @@
 #   $3 - URL da cloud image
 #   $4 - Tipo de OS (l26 para Linux 2.6+)
 #   $5 - Descrição do template
+#   $6 - URL HTTPS opcional do manifesto SHA256SUMS
 # =============================================================================
+verify_image_checksum() {
+    local image_path="$1"
+    local checksum_url="$2"
+    local image_file
+    image_file=$(basename "$image_path")
+
+    if [[ "$checksum_url" != https://* ]]; then
+        log_error "URL de checksum inválida para '${image_file}': somente HTTPS é aceito."
+        return 1
+    fi
+
+    local manifest
+    if ! manifest=$(wget --https-only -q -O - "$checksum_url"); then
+        log_error "Não foi possível baixar o manifesto SHA256SUMS por HTTPS: ${checksum_url}"
+        return 1
+    fi
+
+    # Comparar o nome do arquivo como valor literal evita interpretar o nome como
+    # regex/glob. O manifesto oficial pode usar "arquivo" ou "*arquivo".
+    local expected_hash
+    if ! expected_hash=$(awk -v target="$image_file" '
+        function normalized_name(value) {
+            sub(/^\*/, "", value)
+            sub(/^\.\//, "", value)
+            return value
+        }
+        length($1) == 64 && $1 !~ /[^[:xdigit:]]/ {
+            if (normalized_name($2) == target) {
+                print tolower($1)
+                found = 1
+                exit
+            }
+        }
+        END {
+            if (!found) {
+                exit 1
+            }
+        }
+    ' <<< "$manifest"); then
+        log_error "SHA256SUMS não contém um hash SHA-256 válido para '${image_file}'."
+        return 1
+    fi
+
+    local actual_hash
+    if ! actual_hash=$(sha256sum -- "$image_path" | awk '{print tolower($1)}'); then
+        log_error "Não foi possível calcular o SHA-256 da imagem '${image_file}'."
+        return 1
+    fi
+
+    if [[ "$actual_hash" != "$expected_hash" ]]; then
+        log_error "Checksum SHA-256 divergente para '${image_file}'."
+        log_error "Esperado: ${expected_hash}"
+        log_error "Obtido:   ${actual_hash}"
+        return 1
+    fi
+
+    log_info "Checksum SHA-256 validado para '${image_file}'."
+    return 0
+}
+
 create_linux_template() {
     local vmid="$1"
     local name="$2"
     local image_url="$3"
     local ostype="${4:-l26}"
     local description="${5:-Template criado automaticamente}"
+    local checksum_url="${6:-}"
 
     log_info "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     log_info "Iniciando criação do template: ${name} (VMID: ${vmid})"
@@ -57,14 +120,20 @@ create_linux_template() {
     # Passo 2: Download da cloud image
     # -------------------------------------------------------------------------
     local image_path
-    image_path=$(download_image "$image_url" "$DOWNLOAD_DIR")
-    if [[ $? -ne 0 ]] || [[ -z "$image_path" ]]; then
+    if ! image_path=$(download_image "$image_url" "$DOWNLOAD_DIR") || [[ -z "$image_path" ]]; then
         log_error "Falha no download da imagem para '${name}'. Pulando."
         return 1
     fi
 
     local image_file
     image_file=$(basename "$image_path")
+
+    # A validação é feita também para imagens já armazenadas em cache e precisa
+    # terminar com sucesso antes de qualquer qm create.
+    if [[ -n "$checksum_url" ]] && ! verify_image_checksum "$image_path" "$checksum_url"; then
+        log_error "Falha na validação de integridade da imagem para '${name}'. Pulando."
+        return 1
+    fi
 
     # -------------------------------------------------------------------------
     # Passo 3: Criar a VM base
@@ -258,6 +327,16 @@ CLOUDINIT_EOF
 # FUNÇÕES ESPECÍFICAS POR DISTRIBUIÇÃO
 # =============================================================================
 
+create_ubuntu_2004_template() {
+    create_linux_template \
+        "$VMID_UBUNTU_2004" \
+        "ubuntu-2004-template" \
+        "$URL_UBUNTU_2004" \
+        "l26" \
+        "Ubuntu 20.04 LTS (Focal Fossa) - Cloud-Init Template | PVE ${PVE_FULL_VERSION:-N/A} | Criado em: $(date '+%Y-%m-%d')" \
+        "$URL_UBUNTU_2004_SHA256SUMS"
+}
+
 create_ubuntu_2404_template() {
     create_linux_template \
         "$VMID_UBUNTU_2404" \
@@ -348,6 +427,13 @@ create_all_linux_templates() {
 
     log_info "Iniciando criação de TODOS os templates Linux..."
     echo ""
+
+    # Ubuntu 20.04
+    if create_ubuntu_2004_template; then
+        created+=("ubuntu-2004-template (VMID: ${VMID_UBUNTU_2004})")
+    else
+        failed+=("ubuntu-2004-template (VMID: ${VMID_UBUNTU_2004})")
+    fi
 
     # Ubuntu 24.04
     if create_ubuntu_2404_template; then

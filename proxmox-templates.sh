@@ -17,6 +17,7 @@
 #   linux               Cria todos os templates Linux
 #   windows             Cria todos os templates Windows Server
 #   preflight           Valida ambiente, storages, bridge e VMIDs sem criar VMs
+#   ubuntu-2004         Cria apenas o template Ubuntu 20.04
 #   ubuntu-2404         Cria apenas o template Ubuntu 24.04
 #   ubuntu-2604         Cria apenas o template Ubuntu 26.04
 #   debian-12           Cria apenas o template Debian 12
@@ -36,6 +37,7 @@
 #   ./proxmox-templates.sh all
 #   ./proxmox-templates.sh preflight
 #   ./proxmox-templates.sh linux
+#   ./proxmox-templates.sh ubuntu-2004
 #   ./proxmox-templates.sh ubuntu-2404
 #   ./proxmox-templates.sh ubuntu-2604
 #   ./proxmox-templates.sh finalize-windows 9007
@@ -102,6 +104,7 @@ show_help() {
     printf "  %-25s %s\n" "windows" "Cria todos os templates Windows Server"
     printf "  %-25s %s\n" "preflight" "Valida ambiente, storages, bridge e VMIDs sem criar VMs"
     printf "  %-25s %s\n" "" ""
+    printf "  %-25s %s\n" "ubuntu-2004" "Cria template Ubuntu 20.04 LTS (VMID: ${VMID_UBUNTU_2004})"
     printf "  %-25s %s\n" "ubuntu-2404" "Cria template Ubuntu 24.04 LTS (VMID: ${VMID_UBUNTU_2404})"
     printf "  %-25s %s\n" "ubuntu-2604" "Cria template Ubuntu 26.04 LTS (VMID: ${VMID_UBUNTU_2604})"
     printf "  %-25s %s\n" "debian-12" "Cria template Debian 12 Bookworm (VMID: ${VMID_DEBIAN_12})"
@@ -135,6 +138,7 @@ list_templates() {
 
     # Iterar sobre todos os VMIDs de template configurados
     local vmids=(
+        "$VMID_UBUNTU_2004"
         "$VMID_UBUNTU_2404"
         "$VMID_UBUNTU_2604"
         "$VMID_DEBIAN_12"
@@ -245,7 +249,7 @@ main() {
     case "$command" in
         all)
             run_preflight_checks \
-                "$VMID_UBUNTU_2404" "$VMID_UBUNTU_2604" \
+                "$VMID_UBUNTU_2004" "$VMID_UBUNTU_2404" "$VMID_UBUNTU_2604" \
                 "$VMID_DEBIAN_12" "$VMID_DEBIAN_13" \
                 "$VMID_CENTOS_STREAM_9" "$VMID_ROCKY_8" "$VMID_ROCKY_9" \
                 "$VMID_ORACLE_8" "$VMID_ORACLE_9" \
@@ -268,7 +272,7 @@ main() {
 
         linux)
             run_preflight_checks \
-                "$VMID_UBUNTU_2404" "$VMID_UBUNTU_2604" \
+                "$VMID_UBUNTU_2004" "$VMID_UBUNTU_2404" "$VMID_UBUNTU_2604" \
                 "$VMID_DEBIAN_12" "$VMID_DEBIAN_13" \
                 "$VMID_CENTOS_STREAM_9" "$VMID_ROCKY_8" "$VMID_ROCKY_9" \
                 "$VMID_ORACLE_8" "$VMID_ORACLE_9"
@@ -285,6 +289,12 @@ main() {
 
         preflight)
             run_readonly_preflight
+            ;;
+
+        ubuntu-2004)
+            run_preflight_checks "$VMID_UBUNTU_2004"
+            show_config_summary
+            create_ubuntu_2004_template
             ;;
 
         ubuntu-2404)

@@ -298,6 +298,7 @@ check_snippets_storage() {
 # Exibe a disponibilidade dos VMIDs configurados e falha se houver conflito.
 check_configured_vmids() {
     local vmids=(
+        "$VMID_UBUNTU_2004"
         "$VMID_UBUNTU_2404" "$VMID_UBUNTU_2604"
         "$VMID_DEBIAN_12" "$VMID_DEBIAN_13"
         "$VMID_CENTOS_STREAM_9" "$VMID_ROCKY_8" "$VMID_ROCKY_9"
@@ -565,6 +566,7 @@ show_template_table() {
     echo -e "${COLOR_BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${COLOR_NC}"
     printf "  %-8s %-35s %-10s\n" "VMID" "TEMPLATE" "TIPO"
     printf "  %-8s %-35s %-10s\n" "--------" "-----------------------------------" "----------"
+    printf "  %-8s %-35s %-10s\n" "${VMID_UBUNTU_2004}" "ubuntu-2004-template" "Linux"
     printf "  %-8s %-35s %-10s\n" "${VMID_UBUNTU_2404}" "ubuntu-2404-template" "Linux"
     printf "  %-8s %-35s %-10s\n" "${VMID_UBUNTU_2604}" "ubuntu-2604-template" "Linux"
     printf "  %-8s %-35s %-10s\n" "${VMID_DEBIAN_12}" "debian-12-template" "Linux"

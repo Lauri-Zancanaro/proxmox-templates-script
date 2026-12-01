@@ -45,4 +45,5 @@ jobs:
       - name: Run behavior tests
         run: |
           bash tests/test-utils.sh
+          bash tests/test-linux.sh
           bash tests/test-windows.sh
