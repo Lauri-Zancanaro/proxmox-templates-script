@@ -28,7 +28,9 @@
 #   win-2019            Cria apenas o template Windows Server 2019
 #   win-2022            Cria apenas o template Windows Server 2022
 #   win-2025            Cria apenas o template Windows Server 2025
+#   truenas-2510        Prepara VM TrueNAS Community Edition 25.10
 #   finalize-windows    Finaliza template Windows pós-instalação manual
+#   finalize-truenas    Finaliza template TrueNAS após confirmações explícitas
 #   list                Lista os templates existentes
 #   version             Exibe a versão do Proxmox VE e QEMU detectados
 #   help                Exibe esta ajuda
@@ -41,6 +43,8 @@
 #   ./proxmox-templates.sh ubuntu-2404
 #   ./proxmox-templates.sh ubuntu-2604
 #   ./proxmox-templates.sh finalize-windows 9007
+#   ./proxmox-templates.sh truenas-2510
+#   ./proxmox-templates.sh finalize-truenas 9014 --confirm-installed --confirm-identity-clean
 #
 # Autor: mecloud360
 # Repositório: https://github.com/Lauri-Zancanaro/proxmox-templates-script
@@ -87,6 +91,10 @@ source "${SCRIPT_DIR}/scripts/linux-templates.sh"
 # shellcheck source=scripts/windows-templates.sh
 source "${SCRIPT_DIR}/scripts/windows-templates.sh"
 
+# Carregar módulo TrueNAS (comandos explícitos; não participa de all/linux).
+# shellcheck source=scripts/truenas-templates.sh
+source "${SCRIPT_DIR}/scripts/truenas-templates.sh"
+
 # =============================================================================
 # Função de ajuda
 # =============================================================================
@@ -118,7 +126,10 @@ show_help() {
     printf "  %-25s %s\n" "win-2022" "Cria template Windows Server 2022 (VMID: ${VMID_WIN_2022})"
     printf "  %-25s %s\n" "win-2025" "Cria template Windows Server 2025 (VMID: ${VMID_WIN_2025})"
     printf "  %-25s %s\n" "" ""
+    printf "  %-25s %s\n" "truenas-2510" "Prepara TrueNAS CE 25.10 (VMID: ${TRUENAS_VM_ID})"
+    printf "  %-25s %s\n" "" ""
     printf "  %-25s %s\n" "finalize-windows <VMID>" "Finaliza template Windows após instalação"
+    printf "  %-25s %s\n" "finalize-truenas <VMID>" "Finaliza TrueNAS com confirmações explícitas"
     printf "  %-25s %s\n" "list" "Lista templates existentes no cluster"
     printf "  %-25s %s\n" "version" "Exibe versão do PVE e QEMU detectados"
     printf "  %-25s %s\n" "help" "Exibe esta mensagem de ajuda"
@@ -369,9 +380,17 @@ main() {
             create_win_2025_template
             ;;
 
+        truenas-2510)
+            prepare_truenas_vm "$@"
+            ;;
+
         finalize-windows)
             run_preflight_checks
             finalize_windows_template "$@"
+            ;;
+
+        finalize-truenas)
+            finalize_truenas_template "$@"
             ;;
 
         list)

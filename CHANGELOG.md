@@ -8,14 +8,33 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo. O 
 
 - Suporte ao template Ubuntu 20.04 LTS (Focal Fossa), com VMID configurável `9013`, comando `ubuntu-2004` e inclusão nos fluxos Linux/all.
 - Exemplos sem segredos de `cloudbase-init.conf` e `cloudbase-init-unattend.conf` para o ConfigDrive do Proxmox, validados no Windows Server 2019 da VM 9012 antes do Sysprep.
+- Fluxo explícito do TrueNAS Community Edition 25.10: `truenas-2510` prepara a VM de instalação e `finalize-truenas` finaliza somente após as confirmações operacionais; o módulo permanece fora de `all`, `linux` e dos loops de criação.
+- Receita operacional do TrueNAS Community Edition 25.10.8 para full clone, serial `MANUS-TN-ID`, ISO auxiliar, personalização offline antes do primeiro boot e auditoria por instância, sem transformar essa etapa em clonagem automática do módulo.
 
 ### Segurança
 
 - A imagem Ubuntu 20.04 é validada contra o manifesto `SHA256SUMS` baixado novamente por HTTPS, inclusive quando está em cache, antes de qualquer `qm create`; não há validação GPG automática.
+- A preparação TrueNAS mantém a VM desligada, `onboot=0`, `firewall=1`, `link_down=1` e sem `ipconfig`; o DHCP padrão do guest não alcança a rede enquanto o link permanece desconectado. Não injeta credenciais, não usa Cloud-Init/APT e não cria clones.
+- A personalização offline TrueNAS exige JSON com exatamente `vmid`, `product_uuid` e `bootdisk_serial`, um único disco de 32 GiB, DMI/serial correspondentes, um único vdev no bootpool e os guards pristine/firstboot antes de alterar qualquer estado.
+- A sanitização permitida é limitada ao único `ssh_privatekey` legado que corresponde ao blob factory conhecido; não há limpeza ampla, descriptografia presumida de seed nem auditoria com valores privados. `zpool reguid` não é rollback reversível; recriar um clone pristine é o caminho preferível.
+
+### Validação real
+
+- Em 04/12/2026, a rotina offline v3 concluiu nos full clones `9015`/`9016` com exit zero/export normal. Primeiro boot e reboot dos dois clones produziram quatro auditorias reais, com 65 critérios de identidade/boot aprovados, chaves/certificados/seeds exclusivos e persistência após reboot.
+- A base pré-instalada `9014` foi convertida em template no PVE 8.4.17, sem primeiro boot do SO e sem autenticação predefinida. Clones de teste preservados desligados/isolados; mídia auxiliar antiga desanexada. Não houve clone adicional após a conversão da base em template.
+- Avisos auxiliares de console/Samba/IPA e rebuild de initramfs foram preservados, não mascarados. Cadastro de administrador, WebUI por rede, dados/shares, upgrades, PVE9 e NAS de produção não foram homologados.
+
+### Alterado
+
+- A documentação TrueNAS deixou de dizer que não existe personalização: distingue a preparação/finalização do módulo dos utilitários offline executados pelo operador e proíbe o caminho Clone GUI → boot direto.
+- O finalizador exige o conjunto de tags `truenas;community-edition;25.10;install;pve8`, independentemente da ordem, e aceita o nome operacional mediante override explícito.
 
 ### Corrigido
 
 - O fluxo Windows deixou de assumir `local:iso`: o storage das ISOs agora é configurado por `WINDOWS_ISO_STORAGE`, usado para anexar e remover o ISO `autounattend` corretamente.
+- O boot disk TrueNAS conserva `TRUENAS_BOOT_DISK_SIZE=32G` na configuração, mas converte o valor validado para GiB numéricos (`storage:32`) antes de `qm create`; a finalização também aceita a forma realista `virtio=MAC,bridge=...` e exige a identidade `TRUENAS_VM_NAME` exata.
+- A preparação TrueNAS usa boot exclusivo no instalador ISO, sem fallback automático para o SO. Mount namespace privado, chroot completo e Python instalado corrigiram a reconstrução real de initramfs/GRUB; cleanup falho invalida a preparação.
+- O auditor aceita literais Python `True`/`False`/`None` retornados por `midclt`, além de JSON. O comparador das quatro auditorias e seus testes positivos/negativos foram integrados ao repositório e ao CI.
 - O caminho de host das ISOs é resolvido por `pvesm path`, mantendo `DOWNLOAD_DIR` alinhado ao storage configurado.
 - A ordem das mídias Windows foi corrigida para manter a ISO VirtIO em `ide1`/`E:` e o `autounattend` em `ide2`; o Windows PE agora carrega somente `vioscsi`, evitando a falha `Windows Setup could not install one or more boot-critical drivers`.
 - O `DiskConfiguration` UEFI deixou de tentar modificar a partição MSR; a partição Windows agora usa ordem 2, letra `C:` e o layout recomendado pela Microsoft, evitando o cancelamento da instalação na etapa de particionamento.

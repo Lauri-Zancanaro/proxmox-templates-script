@@ -7,12 +7,14 @@ on:
       - '**.sh'
       - '**.env'
       - '**.env.example'
+      - '**.py'
   pull_request:
     branches: [ main ]
     paths:
       - '**.sh'
       - '**.env'
       - '**.env.example'
+      - '**.py'
 
 jobs:
   shellcheck:
@@ -47,3 +49,8 @@ jobs:
           bash tests/test-utils.sh
           bash tests/test-linux.sh
           bash tests/test-windows.sh
+          bash tests/test-truenas.sh
+          bash tests/test-truenas-offline.sh
+          python3 tests/test-truenas-audit.py
+          python3 tests/test-truenas-compare.py
+          python3 -m py_compile scripts/truenas-audit-identity.py scripts/truenas-compare-audits.py

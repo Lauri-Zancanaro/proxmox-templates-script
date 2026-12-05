@@ -1,6 +1,6 @@
 # Proxmox VE Template Scripts
 
-Um conjunto de scripts profissionais, modulares e automatizados para a criação de templates de Máquinas Virtuais (VMs) no Proxmox VE. Este projeto suporta múltiplas distribuições Linux (utilizando Cloud-Init) e Windows Server (utilizando Cloudbase-Init), seguindo as melhores práticas recomendadas pela documentação oficial do Proxmox e pela comunidade [1] [2].
+Um conjunto de scripts profissionais e modulares para a criação de templates de Máquinas Virtuais (VMs) no Proxmox VE. Este projeto suporta múltiplas distribuições Linux (utilizando Cloud-Init), Windows Server (utilizando Cloudbase-Init) e um fluxo manual separado para TrueNAS Community Edition. O fluxo TrueNAS não deve ser confundido com instalação automática, clonagem automática ou configuração automática da WebUI.
 
 ## Compatibilidade
 
@@ -29,6 +29,7 @@ O script orquestra o download, configuração de hardware, injeção de credenci
 | Windows Server 2019 | 9012        | Cloudbase-Init      | Instalação ISO    |
 | Windows Server 2022 | 9007        | Cloudbase-Init      | Instalação ISO    |
 | Windows Server 2025 | 9008        | Cloudbase-Init      | Instalação ISO    |
+| TrueNAS CE 25.10   | 9014        | ISO/manual + gate   | Instalação ISO    |
 
 ## Arquitetura do Projeto
 
@@ -40,6 +41,8 @@ A solução foi projetada de forma modular para facilitar a manutenção e escal
 *   **`scripts/utils.sh`**: Funções utilitárias de log, detecção de versão PVE, validação e tratamento de erros.
 *   **`scripts/linux-templates.sh`**: Lógica de criação para templates Linux.
 *   **`scripts/windows-templates.sh`**: Lógica de criação para templates Windows Server.
+*   **`scripts/truenas-templates.sh`**: Preparação e finalização explícitas de uma base TrueNAS, sem Cloud-Init/APT, sem credenciais automáticas e sem criação automática de clones.
+*   **`scripts/truenas-personalize-offline.sh`** e **`scripts/truenas-audit-identity.py`**: personalização offline e auditoria por instância, executadas pelo operador a partir de uma ISO auxiliar conforme a receita dedicada.
 
 ## Pré-requisitos
 
@@ -129,9 +132,62 @@ A criação de templates Windows é um processo **semi-automatizado**, pois a Mi
     ./proxmox-templates.sh finalize-windows 9012  # Windows Server 2019
     ```
 
+### 5. Preparar uma base TrueNAS Community Edition 25.10.8
+
+O TrueNAS tem requisitos maiores de CPU e RAM que os templates Ubuntu deste
+projeto: o default é **4 vCPUs e 16 GiB**, contra 2 vCPUs e 2 GiB no Ubuntu.
+Ele não usa Cloud-Init nem APT neste fluxo. A preparação é deliberadamente
+separada de `all`, `linux` e dos loops de criação.
+
+```bash
+# Baixa/verifica a ISO 25.10.8 e cria somente a VM desligada de instalação.
+./proxmox-templates.sh truenas-2510
+```
+
+Use o console Proxmox para instalar manualmente no único boot disk de 32 GiB.
+A base começa com `onboot=0`, `firewall=1`, `link_down=1` e sem
+`ipconfig`; o DHCP padrão do guest não alcança a rede com o link desconectado.
+Ela deve permanecer sem primeiro boot do sistema instalado,
+sem autenticação/usuário administrativo (`auth=None`) e sem configuração
+inicial da WebUI. Desligue a ISO antes de qualquer boot normal da base.
+
+Para cada instância, faça um **full clone** e siga a receita de
+[docs/TRUENAS-COMMUNITY-EDITION-25.10.md](docs/TRUENAS-COMMUNITY-EDITION-25.10.md):
+serial único `MANUS-TN-ID` no `scsi0` sem trocar as opções do volume, SMBIOS/MAC
+novos verificados, ISO oficial em `ide2`, ISO auxiliar criada na
+`DEVWORKSTATION` em `ide3`, JSON exato por VM e personalização offline antes do
+primeiro boot. Não use **Clone GUI → boot direto**. O módulo não cria o clone e
+não instala o sistema automaticamente.
+
+Em 04/12/2026, a base pré-instalada `9014` foi finalizada em template no
+Proxmox VE 8.4.17. Os full clones `9015`/`9016` receberam preparação offline
+v3 e passaram por primeiro boot e reboot: quatro auditorias e 65 critérios
+de identidade/boot aprovados. As chaves e identidades ficaram exclusivas por
+clone e persistiram após reboot. Os clones foram preservados desligados e
+isolados. Avisos auxiliares de console/Samba/IPA e limites de validação estão
+registrados no guia; isso não homologa NAS de produção, upgrades ou PVE 9.
+
+Para novas bases, somente depois dos testes reais e da revisão operacional,
+execute a finalização:
+
+```bash
+TRUENAS_FINALIZE_APPROVED=true \
+  ./proxmox-templates.sh finalize-truenas 9014 \
+  --confirm-installed --confirm-identity-clean
+```
+
+As flags são afirmações operacionais do operador, não uma solicitação de nova
+aprovação no Manus e não substituem a auditoria. O finalizador remove a ISO
+esperada, ajusta o boot e converte somente a VM autorizada em template; não
+inicia VMs, injeta credenciais, configura WebUI ou cria clones.
+
 ## Utilizando os Templates Criados
 
 Após a criação, você pode clonar rapidamente novas VMs a partir dos templates.
+As instruções genéricas abaixo são somente para os templates Linux/Windows.
+Para TrueNAS, siga a receita operacional dedicada; o clone precisa de serial,
+identidade e personalização offline antes do primeiro boot. Não use
+**Clone GUI → boot direto** para TrueNAS.
 
 **Via Interface Web (GUI):**
 1. Clique com o botão direito no template desejado e selecione "Clone".
@@ -158,7 +214,7 @@ qm start 100
 
 Este script incorpora diversas boas práticas consolidadas:
 *   **Hardware Otimizado:** Utiliza `virtio-scsi-pci` (ou `virtio-scsi-single`) para máxima performance de I/O [1].
-*   **QEMU Guest Agent:** Habilitado por padrão em todos os templates para comunicação bidirecional hypervisor-guest.
+*   **QEMU Guest Agent:** Habilitado por padrão nos templates Linux/Windows que o utilizam; o fluxo TrueNAS não instala nem habilita o agente.
 *   **Thin Provisioning:** Ativação do parâmetro `discard=on` no disco e `fstrim_cloned_disks=1` no Guest Agent para recuperar espaço em disco.
 *   **Windows Server 2019:** Usa `ostype=win10` e os drivers VirtIO `2k19`, conforme as boas práticas oficiais do Proxmox [4].
 *   **Segurança Windows:** Configuração automática de TPM 2.0, UEFI (OVMF) e Secure Boot para templates Windows Server.
@@ -184,6 +240,7 @@ Este projeto inclui um workflow do GitHub Actions (`.github/workflows/shellcheck
 |-----------|----------|
 | [docs/UBUNTU-2004-TEMPLATE.md](docs/UBUNTU-2004-TEMPLATE.md) | Guia do template Ubuntu 20.04, checksum, Cloud-Init e clonagem |
 | [docs/WINDOWS-TEMPLATES.md](docs/WINDOWS-TEMPLATES.md) | Guia completo para criação de templates Windows Server (Cloudbase-Init, Sysprep, troubleshooting) |
+| [docs/TRUENAS-COMMUNITY-EDITION-25.10.md](docs/TRUENAS-COMMUNITY-EDITION-25.10.md) | Fluxo TrueNAS 25.10, base manual, isolamento, identidade e finalização |
 | [docs/TESTING_GUIDE.md](docs/TESTING_GUIDE.md) | Guia de pré-flight, homologação, clone e validação segura antes do deploy |
 
 ## Referências
