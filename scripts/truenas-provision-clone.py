@@ -569,6 +569,8 @@ def validate_target_config(
         raise StateError("serial0 deve permanecer socket")
     if require_offline_iso and "ide2" not in config:
         raise StateError("ISO oficial não está anexada para offline")
+    if require_offline_iso and config.get("boot") != "order=ide2":
+        raise StateError("offline exige boot exclusivo da ISO oficial")
 
 
 def _random_mac(source_mac: Optional[str]) -> str:
@@ -667,6 +669,37 @@ def _state_target_matches(state: Mapping[str, Any], config: Mapping[str, str]) -
 def validate_owned_state(state: Mapping[str, Any], current_config: Mapping[str, str]) -> None:
     """Guard chamado antes de cada mutação host relevante."""
     _state_target_matches(state, current_config)
+
+
+def validate_media_attachment(state: Mapping[str, Any], config: Mapping[str, str]) -> None:
+    """Aceita somente os dois CDs solicitados e o append de boot do PVE.
+
+    Esta validação transitória NÃO autoriza boot nem recupera state failed.
+    O chamador exige stopped e normaliza boot em uma chamada separada.
+    """
+    saved = dict(state["target"]["config"])
+    if "ide2" in saved or "ide3" in saved:
+        raise StateError("anexação exige slots de mídia inicialmente vazios")
+    normalized = dict(config)
+    for key, volume in (("ide2", state["iso_volume"]), ("ide3", state["tools_iso"]["volume"])):
+        actual_volume, options = _split_options(config.get(key, ""))
+        fields = _options_map(options)
+        if actual_volume != volume or fields.get("media") != "cdrom" or set(fields) - {"media", "size"}:
+            raise StateError("mídia anexada diverge da solicitada: " + key)
+        normalized.pop(key, None)
+    previous_boot = saved.get("boot")
+    actual_boot = config.get("boot")
+    if actual_boot != previous_boot:
+        previous_devices = previous_boot[6:].split(";") if previous_boot and previous_boot.startswith("order=") else []
+        actual_devices = actual_boot[6:].split(";") if actual_boot and actual_boot.startswith("order=") else []
+        expected = set(previous_devices) | {"ide2", "ide3"}
+        if not previous_devices or len(actual_devices) != len(expected) or set(actual_devices) != expected:
+            raise StateError("boot transitório contém alteração além do append dos CDs")
+    if "boot" in saved:
+        normalized["boot"] = saved["boot"]
+    else:
+        normalized.pop("boot", None)
+    validate_owned_state(state, normalized)
 
 
 def _base_state(
@@ -1396,16 +1429,28 @@ def _run_prepare(
             atomic_write_json(state_path, state)
 
             validate_owned_state(state, config)
-            # PVE acrescenta CD recém-anexado à ordem de boot anterior.
-            # Aplicar mídias+boot atomicamente evita scsi0;ide2 transitório
-            # e mantém a política sem fallback mesmo antes do read-back.
+            _require_stopped(target, runner)
+            # PVE 8.4.5 pode sobrescrever --boot na mesma chamada que anexa
+            # CDs, pois processa parâmetros em ordem não definida. Nunca
+            # iniciar aqui: anexar parado, validar SOMENTE os CDs esperados
+            # e o append transitório, depois definir boot em chamada isolada.
             runner.run([
                 "qm", "set", str(target),
                 "--ide2", f"{iso_volume},media=cdrom",
                 "--ide3", f"{tools['volume']},media=cdrom",
-                "--boot", "order=ide2",
             ], timeout=60)
             config = parse_qm_config(runner.qm_config(target))
+            _require_stopped(target, runner)
+            validate_media_attachment(state, config)
+            prepared_snapshot = dict(config)
+            prepared_snapshot["boot"] = "order=ide2"
+            runner.qm_set(target, "--boot", "order=ide2")
+            config = parse_qm_config(runner.qm_config(target))
+            _require_stopped(target, runner)
+            if config.get("boot") != "order=ide2":
+                raise StateError("PVE não confirmou boot exclusivo da ISO")
+            if config != prepared_snapshot:
+                raise StateError("configuração mudou além da anexação e boot solicitados")
             validate_target_config(config, vmid=target, name=name, product_uuid=new_uuid, mac=new_mac, serial=serial, bridge=bridge, require_offline_iso=True)
             _refresh_target_state(state, config)
             state["phase"] = "tools_attached"
@@ -1499,6 +1544,11 @@ def _wait_stopped(vmid: int, runner: CommandRunner, timeout: int = 120) -> None:
 def _require_running(vmid: int, runner: CommandRunner) -> None:
     if not re.search(r"(?:^|\n)status:\s*running\s*(?:\n|$)", runner.qm_status(vmid).lower()):
         raise RefusalError("target precisa estar running; o operador deve iniciar a VM")
+
+
+def _require_stopped(vmid: int, runner: CommandRunner) -> None:
+    if not re.search(r"(?:^|\n)status:\s*stopped\s*(?:\n|$)", runner.qm_status(vmid).lower()):
+        raise RefusalError("target deve permanecer stopped durante a preparação de mídia")
 
 
 def run_offline(

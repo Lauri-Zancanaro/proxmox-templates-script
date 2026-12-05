@@ -43,6 +43,7 @@ def source_config():
         "template": "1",
         "bios": "ovmf",
         "machine": "q35",
+        "boot": "order=scsi0",
         "scsi0": "cephfs-lvm:vm-9014-disk-0,discard=on,size=32G,serial=MANUS-TN-9014",
         "efidisk0": "cephfs-lvm:vm-9014-disk-0,efitype=4m,pre-enrolled-keys=0",
         "net0": "virtio=02:aa:bb:cc:dd:ee,bridge=vmbr1,firewall=1,link_down=1",
@@ -126,6 +127,21 @@ def console_fixture(root, *, phase, official_iso=False):
     return work, state_path, fake, config
 
 
+def media_attachment_fixture():
+    config = console_target_config(official_iso=False)
+    config.pop("ide3")
+    state = console_state(config, phase="cloned", tools_sha256="b" * 64)
+    attached = dict(config)
+    attached.update(
+        {
+            "ide2": "cephfs:iso/TrueNAS-SCALE-25.10.8.iso,media=cdrom",
+            "ide3": "cephfs:iso/tools.iso,media=cdrom",
+            "boot": "order=scsi0;ide3;ide2",
+        }
+    )
+    return state, attached
+
+
 def framed_guest_result(result, rc_marker):
     return (
         "MANUS_BOOTSTRAP_BEGIN\n"
@@ -145,6 +161,7 @@ class FakeRunner:
         self.statuses = {9014: "status: stopped"}
         self.iso = None
         self.aux_iso = None
+        self.after_media = None
 
     def qm_status(self, vmid):
         self.calls.append(("qm_status", vmid))
@@ -181,8 +198,19 @@ class FakeRunner:
             self.statuses[target_vmid] = "status: stopped"
         if args[:2] == ["qm", "set"]:
             vmid = int(args[2])
-            for index in range(3, len(args), 2):
-                self.qm_set(vmid, args[index], args[index + 1])
+            pairs = [(args[index], args[index + 1]) for index in range(3, len(args), 2)]
+            media_keys = [option[2:] for option, _ in pairs if option in {"--ide2", "--ide3"}]
+            previous_boot = self.configs[vmid].get("boot")
+            for option, value in pairs:
+                self.qm_set(vmid, option, value)
+            if media_keys and previous_boot and previous_boot.startswith("order="):
+                previous_devices = previous_boot[6:].split(";")
+                appended = [key for key in reversed(media_keys) if key not in previous_devices]
+                # PVE derives the transient order from the boot value read
+                # before the command and can ignore --boot in that same call.
+                self.configs[vmid]["boot"] = "order=" + ";".join(previous_devices + appended)
+                if self.after_media is not None:
+                    self.after_media(vmid)
         if args and args[0] in {"xorriso", "genisoimage"}:
             output = Path(args[args.index("-o") + 1])
             output.write_bytes(b"mock iso")
@@ -255,6 +283,32 @@ class PureGuardTests(unittest.TestCase):
             MODULE.validate_only_serial_changed(source["scsi0"], bad, "MANUS-TN-9017")
         with self.assertRaises(MODULE.RefusalError):
             MODULE.validate_source_config({**source, "scsi1": source["scsi0"]}, 9014)
+
+    def test_media_attachment_guard_rejects_unexpected_topology_mutations(self):
+        state, attached = media_attachment_fixture()
+        mutations = {
+            "wrong_iso": lambda value: value.update(
+                ide2="cephfs:iso/wrong.iso,media=cdrom"
+            ),
+            "changed_uuid": lambda value: value.update(
+                smbios1="uuid=33333333-4444-5555-6666-777777777777"
+            ),
+            "extra_disk": lambda value: value.update(scsi1=value["scsi0"]),
+            "changed_nic": lambda value: value.update(
+                net0="virtio=02:99:88:77:66:55,bridge=vmbr0,firewall=1,link_down=1"
+            ),
+            "boot_net0": lambda value: value.update(boot="order=scsi0;ide3;ide2;net0"),
+            "extra_cd": lambda value: value.update(
+                ide4="cephfs:iso/extra.iso,media=cdrom"
+            ),
+            "enabled_agent": lambda value: value.update(agent="enabled=1"),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(mutation=name):
+                candidate = dict(attached)
+                mutate(candidate)
+                with self.assertRaises(MODULE.StateError):
+                    MODULE.validate_media_attachment(state, candidate)
 
     def test_source_requires_template_ovmf_and_q35(self):
         source = source_config()
@@ -745,6 +799,7 @@ class DryRunAndStateTests(unittest.TestCase):
             iso.write_bytes(b"official placeholder")
             fake = FakeRunner()
             fake.iso = iso
+            source_before = dict(fake.configs[9014])
             with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
                 MODULE, "_check_dependencies"
             ), mock.patch.object(
@@ -767,19 +822,88 @@ class DryRunAndStateTests(unittest.TestCase):
                 )
             self.assertEqual(result["phase"], "tools_attached")
             self.assertTrue(any(call[0] == "run" and call[1][:2] == ["qm", "clone"] for call in fake.calls))
-            qm_sets = [call for call in fake.calls if call[0] == "qm_set"]
-            self.assertEqual(
-                [call[2] for call in qm_sets],
-                ["--smbios1", "--net0", "--scsi0", "--onboot", "--agent", "--serial0", "--ide2", "--ide3", "--boot"],
-            )
+            media_calls = [
+                call[1]
+                for call in fake.calls
+                if call[0] == "run"
+                and call[1][:3] == ["qm", "set", "9017"]
+                and "--ide2" in call[1]
+            ]
+            self.assertEqual(len(media_calls), 1)
+            self.assertNotIn("--boot", media_calls[0])
             target = fake.configs[9017]
+            self.assertEqual(
+                media_calls[0][3:],
+                [
+                    "--ide2",
+                    "cephfs:iso/TrueNAS-SCALE-25.10.8.iso,media=cdrom",
+                    "--ide3",
+                    target["ide3"],
+                ],
+            )
+            boot_calls = [
+                (index, call)
+                for index, call in enumerate(fake.calls)
+                if call == ("qm_set", 9017, "--boot", "order=ide2")
+            ]
+            self.assertEqual(len(boot_calls), 1)
+            media_index = next(
+                index
+                for index, call in enumerate(fake.calls)
+                if call[0] == "run" and call[1] == media_calls[0]
+            )
+            self.assertLess(media_index, boot_calls[0][0])
+            self.assertFalse(any(call[0] == "run" and call[1][:2] == ["qm", "start"] for call in fake.calls))
+            self.assertEqual(fake.statuses[9017], "status: stopped")
             self.assertIn("vm-9017", target["scsi0"])
             self.assertEqual(MODULE._get_bridge(target), "vmbr0")
             self.assertEqual(target["ide2"].split(",", 1)[0], "cephfs:iso/TrueNAS-SCALE-25.10.8.iso")
             self.assertEqual(target["ide3"].split(",", 1)[0], "cephfs:iso/truenas-provision-9017-" + target["ide3"].split("truenas-provision-9017-", 1)[1].split(",", 1)[0])
+            self.assertEqual(target["boot"], "order=ide2")
+            self.assertIn("link_down=1", target["net0"])
+            self.assertEqual(fake.configs[9014], source_before)
             saved = MODULE.read_state(work / "state.json")
             self.assertEqual(saved["phase"], "tools_attached")
             self.assertIsNone(saved["error"])
+
+    def test_prepare_refuses_running_target_before_boot_normalization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            iso = root / "official.iso"
+            iso.write_bytes(b"official placeholder")
+            fake = FakeRunner()
+            fake.iso = iso
+            fake.after_media = lambda vmid: fake.statuses.__setitem__(vmid, "status: running")
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ), mock.patch.object(
+                MODULE.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+            ):
+                with self.assertRaises(MODULE.RefusalError):
+                    MODULE._run_prepare(
+                        REQUEST,
+                        bridge="vmbr0",
+                        storage="cephfs-lvm",
+                        iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                        tools_storage="cephfs",
+                        work_dir=str(work),
+                        runner=fake,
+                        pve_config_root=str(root / "pve"),
+                        apply=True,
+                    )
+            self.assertEqual(fake.statuses[9017], "status: running")
+            self.assertEqual(fake.configs[9017]["boot"], "order=scsi0;ide3;ide2")
+            self.assertFalse(
+                any(call == ("qm_set", 9017, "--boot", "order=ide2") for call in fake.calls)
+            )
+            self.assertFalse(any(call[0] == "run" and call[1][:2] == ["qm", "start"] for call in fake.calls))
+            failed = MODULE.read_state(work / "state.json")
+            self.assertEqual(failed["phase"], "failed")
 
     def test_resume_cloned_recovers_without_clone_and_records_resume(self):
         with tempfile.TemporaryDirectory() as directory:
