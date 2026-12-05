@@ -1,0 +1,986 @@
+#!/usr/bin/env python3
+"""Testes locais do provisionador TrueNAS; nenhum teste acessa PVE real."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "truenas-provision-clone.py"
+SPEC = importlib.util.spec_from_file_location("truenas_provision_clone", SCRIPT)
+MODULE = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MODULE)
+
+
+REQUEST = {
+    "source_vmid": 9014,
+    "vmid": 9017,
+    "hostname": "truenas-provision-test-9017",
+    "domain": "local",
+    "ipv4": "192.0.2.50/24",
+    "gateway": "192.0.2.1",
+    "dns": ["192.0.2.53"],
+    "validation": {"tcp_host": "192.0.2.53", "tcp_port": 53},
+}
+
+
+def request(**changes):
+    value = json.loads(json.dumps(REQUEST))
+    value.update(changes)
+    return value
+
+
+def source_config():
+    return {
+        "name": "truenas-ce-2510-install",
+        "template": "1",
+        "bios": "ovmf",
+        "machine": "q35",
+        "scsi0": "cephfs-lvm:vm-9014-disk-0,discard=on,size=32G,serial=MANUS-TN-9014",
+        "efidisk0": "cephfs-lvm:vm-9014-disk-0,efitype=4m,pre-enrolled-keys=0",
+        "net0": "virtio=02:aa:bb:cc:dd:ee,bridge=vmbr1,firewall=1,link_down=1",
+        "onboot": "0",
+        "agent": "enabled=0",
+        "serial0": "socket",
+        "smbios1": "uuid=11111111-2222-3333-4444-555555555555",
+    }
+
+
+def qm_text(config, status="stopped"):
+    lines = [f"{key}: {value}" for key, value in config.items()]
+    return "status: " + status + "\n" + "\n".join(lines)
+
+
+def console_target_config(*, official_iso=False):
+    config = source_config()
+    config.pop("template")
+    config.update(
+        {
+            "name": "truenas-provision-test-9017",
+            "scsi0": config["scsi0"].replace("vm-9014", "vm-9017").replace("MANUS-TN-9014", "MANUS-TN-9017"),
+            "efidisk0": config["efidisk0"].replace("vm-9014", "vm-9017"),
+            "smbios1": "uuid=22222222-3333-4444-5555-666666666666",
+            "net0": "virtio=02:11:22:33:44:55,bridge=vmbr0,firewall=1,link_down=1",
+            "boot": "order=ide2" if official_iso else "order=scsi0",
+            "ide3": "cephfs:iso/tools.iso,media=cdrom",
+        }
+    )
+    if official_iso:
+        config["ide2"] = "cephfs:iso/TrueNAS-SCALE-25.10.8.iso,media=cdrom"
+    return config
+
+
+def console_state(config, *, phase, tools_sha256):
+    manifest = MODULE.materialize_manifest(
+        MODULE.normalize_request(REQUEST),
+        "22222222-3333-4444-5555-666666666666",
+        "02:11:22:33:44:55",
+    )
+    return {
+        "schema": "truenas-provision-clone/v1",
+        "phase": phase,
+        "source_vmid": 9014,
+        "vmid": 9017,
+        "bridge": "vmbr0",
+        "iso_volume": "cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+        "manifest": manifest,
+        "manifest_sha256": MODULE.manifest_digest(manifest),
+        "tools_iso": {"volume": "cephfs:iso/tools.iso", "sha256": tools_sha256},
+        "target": {
+            "vmid": 9017,
+            "name": config["name"],
+            "uuid": "22222222-3333-4444-5555-666666666666",
+            "mac": "02:11:22:33:44:55",
+            "serial": "MANUS-TN-9017",
+            "config": config,
+        },
+        "output": {},
+    }
+
+
+def console_fixture(root, *, phase, official_iso=False):
+    work = root / "work"
+    work.mkdir()
+    official = root / "official.iso"
+    official.write_bytes(b"official placeholder")
+    tools = root / "tools.iso"
+    tools.write_bytes(b"tools placeholder")
+    fake = FakeRunner()
+    fake.iso = official
+    fake.aux_iso = tools
+    config = console_target_config(official_iso=official_iso)
+    fake.configs[9017] = config
+    fake.statuses[9017] = "status: running"
+    state_path = work / "state.json"
+    MODULE.atomic_write_json(
+        state_path,
+        console_state(config, phase=phase, tools_sha256=MODULE.sha256_file(tools)),
+    )
+    return work, state_path, fake, config
+
+
+def framed_guest_result(result, rc_marker):
+    return (
+        "MANUS_BOOTSTRAP_BEGIN\n"
+        + json.dumps(result)
+        + "\nMANUS_BOOTSTRAP_END\n"
+        + rc_marker
+        + "0"
+    )
+
+
+class FakeRunner:
+    def __init__(self, *, fail_clone=False, fail_qm_set=False):
+        self.calls = []
+        self.fail_clone = fail_clone
+        self.fail_qm_set = fail_qm_set
+        self.configs = {9014: source_config()}
+        self.statuses = {9014: "status: stopped"}
+        self.iso = None
+        self.aux_iso = None
+
+    def qm_status(self, vmid):
+        self.calls.append(("qm_status", vmid))
+        return self.statuses.get(vmid, "status: stopped")
+
+    def qm_config(self, vmid):
+        self.calls.append(("qm_config", vmid))
+        return "\n".join(f"{key}: {value}" for key, value in self.configs[vmid].items())
+
+    def pvesm_path(self, volume):
+        self.calls.append(("pvesm_path", volume))
+        if volume == "cephfs:iso/TrueNAS-SCALE-25.10.8.iso":
+            return str(self.iso)
+        if self.aux_iso is None:
+            self.aux_iso = (self.iso.parent / "tools.iso") if self.iso else Path("tools.iso")
+        return str(self.aux_iso)
+
+    def run(self, args, **kwargs):
+        self.calls.append(("run", list(args)))
+        if args[:2] == ["qm", "clone"] and self.fail_clone:
+            raise MODULE.CommandError("clone falhou")
+        if args[:2] == ["qm", "clone"]:
+            source_vmid, target_vmid = int(args[2]), int(args[3])
+            clone = dict(self.configs[source_vmid])
+            clone.pop("template", None)
+            clone["smbios1"] = "uuid=cd35e3ae-fa6e-479c-bcfc-fe46a44c39aa"
+            clone["net0"] = clone["net0"].replace("02:aa:bb:cc:dd:ee", "02:ab:cd:ef:12:34")
+            for key in ("scsi0", "efidisk0"):
+                if key in clone:
+                    clone[key] = clone[key].replace(f"vm-{source_vmid}", f"vm-{target_vmid}")
+            if "--name" in args:
+                clone["name"] = args[args.index("--name") + 1]
+            self.configs[target_vmid] = clone
+            self.statuses[target_vmid] = "status: stopped"
+        if args[:2] == ["qm", "set"]:
+            vmid = int(args[2])
+            for index in range(3, len(args), 2):
+                self.qm_set(vmid, args[index], args[index + 1])
+        if args and args[0] in {"xorriso", "genisoimage"}:
+            output = Path(args[args.index("-o") + 1])
+            output.write_bytes(b"mock iso")
+        return ""
+
+    def qm_set(self, vmid, option, value=None):
+        self.calls.append(("qm_set", vmid, option, value))
+        if self.fail_qm_set:
+            raise MODULE.CommandError("primeiro qm set falhou")
+        key = option[2:] if option.startswith("--") else option
+        if key == "delete":
+            self.configs[vmid].pop(str(value), None)
+        elif value is None:
+            self.configs[vmid].pop(key, None)
+        else:
+            self.configs[vmid][key] = value
+            if key in {"ide2", "ide3"}:
+                boot = self.configs[vmid].get("boot", "order=scsi0")
+                if boot.startswith("order=") and key not in boot[6:].split(";"):
+                    self.configs[vmid]["boot"] = boot + ";" + key
+
+
+class ContractTests(unittest.TestCase):
+    def test_request_has_only_host_fields_and_materializes_full_manifest(self):
+        normalized = MODULE.normalize_request(REQUEST)
+        self.assertEqual(set(normalized), MODULE.MANIFEST_KEYS)
+        self.assertEqual(normalized["product_uuid"], MODULE.PLACEHOLDER_UUID)
+        self.assertEqual(normalized["mac"], MODULE.PLACEHOLDER_MAC)
+        self.assertEqual(normalized["bootdisk_serial"], "MANUS-TN-9017")
+        materialized = MODULE.materialize_manifest(
+            normalized, "22222222-3333-4444-5555-666666666666", "02:11:22:33:44:55"
+        )
+        self.assertEqual(materialized["product_uuid"], "22222222-3333-4444-5555-666666666666")
+        self.assertEqual(MODULE.manifest_digest(materialized), MODULE.manifest_digest(materialized))
+
+    def test_request_unknown_duplicate_and_invalid_network_values_rejected(self):
+        with self.assertRaises(MODULE.ProvisionError):
+            MODULE.normalize_request(request(extra=True))
+        with self.assertRaises(MODULE.ProvisionError):
+            MODULE.normalize_request(request(vmid=True))
+        with self.assertRaises(MODULE.ProvisionError):
+            MODULE.normalize_request(request(gateway="172.16.47.1"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "request.json"
+            path.write_text('{"source_vmid":9014,"source_vmid":9015}', encoding="utf-8")
+            with self.assertRaises(MODULE.ProvisionError):
+                MODULE.load_request(path)
+
+    def test_full_manifest_uuid_mac_serial_guards_are_delegated(self):
+        normalized = MODULE.normalize_request(REQUEST)
+        with self.assertRaises(Exception):
+            MODULE.materialize_manifest(normalized, "not-a-uuid", "02:11:22:33:44:55")
+        with self.assertRaises(Exception):
+            MODULE.materialize_manifest(normalized, "22222222-3333-4444-5555-666666666666", "01:11:22:33:44:55")
+
+
+class PureGuardTests(unittest.TestCase):
+    def test_source_and_target_config_guards(self):
+        source = source_config()
+        MODULE.validate_source_config(source, 9014)
+        target = dict(source)
+        target.pop("template")
+        target["name"] = "truenas-truenas-provision-test-9017"
+        target["scsi0"] = target["scsi0"].replace("vm-9014", "vm-9017").replace(
+            "MANUS-TN-9014", "MANUS-TN-9017"
+        )
+        MODULE.validate_only_serial_changed(source["scsi0"], target["scsi0"], "MANUS-TN-9017")
+        with self.assertRaises(MODULE.RefusalError):
+            bad = target["scsi0"] + ",cache=writeback"
+            MODULE.validate_only_serial_changed(source["scsi0"], bad, "MANUS-TN-9017")
+        with self.assertRaises(MODULE.RefusalError):
+            MODULE.validate_source_config({**source, "scsi1": source["scsi0"]}, 9014)
+
+    def test_source_requires_template_ovmf_and_q35(self):
+        source = source_config()
+        for field, value in (("template", "0"), ("bios", "seabios"), ("machine", "i440fx")):
+            invalid = dict(source)
+            invalid[field] = value
+            with self.assertRaises(MODULE.RefusalError):
+                MODULE.validate_source_config(invalid, 9014)
+
+    def test_target_accepts_real_qm_agent_disabled_syntax_but_not_enabled(self):
+        target = dict(source_config())
+        target.pop("template")
+        target["name"] = "truenas-truenas-provision-test-9017"
+        target["scsi0"] = target["scsi0"].replace("vm-9014", "vm-9017").replace(
+            "MANUS-TN-9014", "MANUS-TN-9017"
+        )
+        MODULE.validate_target_config(target, vmid=9017, name=target["name"])
+        target["agent"] = "enabled=0,fstrim_cloned_disks=1"
+        MODULE.validate_target_config(target, vmid=9017, name=target["name"])
+        target["agent"] = "enabled=1"
+        with self.assertRaises(MODULE.StateError):
+            MODULE.validate_target_config(target, vmid=9017, name=target["name"])
+
+    def test_guest_commands_use_matching_audit_and_noncolliding_network_markers(self):
+        offline = MODULE._offline_command(9017)
+        audit = "/run/tn-offline-9017.json"
+        self.assertIn(f"rm -f -- {audit}", offline)
+        self.assertIn("--audit /run/tn-offline.json", offline)
+        self.assertIn(f"cat {audit}", offline)
+        self.assertNotIn(f"--audit {audit}", offline)
+        network = MODULE._network_command(9017, "apply")
+        self.assertIn("MANUS_NETWORK_RC=%s", network)
+        self.assertNotIn("MANUS_GUEST_RC_", network)
+
+    def test_console_handshake_is_sent_on_serial_after_qmp_redirect(self):
+        serials = []
+        qmps = []
+
+        class FakeSerial:
+            def __init__(self, vmid, socket_dir):
+                self.sent = []
+                self.collected = []
+                serials.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return None
+
+            def send(self, text):
+                self.sent.append(text)
+
+            def collect_until(self, markers, timeout, limit=256 * 1024):
+                self.collected.append(list(markers))
+                marker = markers[0]
+                return marker if marker.startswith("MANUS_CONSOLE_READY_") else marker + "0"
+
+        class FakeQMP:
+            def __init__(self, vmid, socket_dir):
+                self.typed = []
+                qmps.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return None
+
+            def type_text(self, text):
+                self.typed.append(text)
+
+        with mock.patch.object(MODULE, "SerialConsole", FakeSerial), mock.patch.object(
+            MODULE, "QMPClient", FakeQMP
+        ), mock.patch.object(MODULE.secrets, "token_hex", return_value="1234567890abcdef"), mock.patch.object(
+            MODULE.time, "sleep"
+        ):
+            output = MODULE._console_run(9017, "printf ok", timeout=2, console_ready=True)
+        self.assertEqual(output, "MANUS_GUEST_RC_1234567890abcdef=0")
+        self.assertEqual(len(qmps[0].typed), 1)
+        self.assertEqual(len(serials[0].sent), 2)
+        handshake = serials[0].sent[0]
+        self.assertTrue(handshake.startswith("stty -echo; printf %s%s"))
+        self.assertIn("'MANUS_CONSOLE_' 'READY_1234567890abcdef'", handshake)
+        self.assertNotIn("MANUS_CONSOLE_READY_1234567890abcdef", handshake)
+
+    def test_existing_serial_root_shell_never_types_on_vga(self):
+        serial = mock.MagicMock()
+        serial.__enter__.return_value = serial
+        serial.collect_until.side_effect = ["ready", "MANUS_GUEST_RC_1234567890abcdef=0\n"]
+        with mock.patch.object(MODULE, "SerialConsole", return_value=serial), mock.patch.object(
+            MODULE, "QMPClient", side_effect=AssertionError("VGA must not be used")
+        ), mock.patch.object(MODULE.secrets, "token_hex", return_value="1234567890abcdef"):
+            output = MODULE._console_run(9017, "true", timeout=2, console_ready=True, serial_shell=True)
+        self.assertIn("=0\n", output)
+        self.assertEqual(serial.send.call_count, 2)
+
+    def test_serial_completion_waits_for_entire_return_code_line(self):
+        serial = MODULE.SerialConsole(9017)
+        serial.sock = mock.MagicMock()
+        serial.sock.recv.side_effect = [b"MANUS_GUEST_RC_nonce=", b"0\n"]
+        output = serial.collect_until(["MANUS_GUEST_RC_nonce="], timeout=2)
+        self.assertEqual(output, "MANUS_GUEST_RC_nonce=0\n")
+        self.assertEqual(serial.sock.recv.call_count, 2)
+
+    def test_process_lock_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real = root / "real.lock"
+            real.write_text("", encoding="ascii")
+            link = root / ".lock"
+            link.symlink_to(real)
+            with self.assertRaises(MODULE.RefusalError):
+                with MODULE.ProcessLock(link):
+                    pass
+
+    def test_target_id_free_checks_qemu_and_lxc_paths_without_cluster_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "nodes/a/qemu-server").mkdir(parents=True)
+            (root / "nodes/a/lxc").mkdir(parents=True)
+            MODULE.ensure_target_free(9017, root)
+            (root / "nodes/a/lxc/9017.conf").write_text("", encoding="utf-8")
+            with self.assertRaises(MODULE.RefusalError):
+                MODULE.ensure_target_free(9017, root)
+
+    def test_parse_markers_rejects_duplicate_wrong_order_and_bad_json(self):
+        good = "noise\nMANUS_BOOTSTRAP_BEGIN\n{\"mode\":\"verify\",\"result\":\"verify_ok\"}\nMANUS_BOOTSTRAP_END\nMANUS_GUEST_RC_abc=0"
+        result, rc = MODULE.parse_framed_guest_result(good, "MANUS_GUEST_RC_abc=")
+        self.assertEqual(result["result"], "verify_ok")
+        self.assertEqual(rc, 0)
+        with self.assertRaises(MODULE.GuestOutputError):
+            MODULE.parse_marked_json("MANUS_BOOTSTRAP_END {} MANUS_BOOTSTRAP_BEGIN")
+        with self.assertRaises(MODULE.GuestOutputError):
+            MODULE.parse_marked_json("MANUS_BOOTSTRAP_BEGIN {} MANUS_BOOTSTRAP_END MANUS_BOOTSTRAP_END")
+        with self.assertRaises(MODULE.GuestOutputError):
+            MODULE.parse_marked_json("MANUS_BOOTSTRAP_BEGIN NaN MANUS_BOOTSTRAP_END")
+
+    def test_phase_guard_rejects_offline_after_identity_prepared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            config = source_config()
+            config.pop("template")
+            config.update(
+                {
+                    "name": "truenas-truenas-provision-test-9017",
+                    "scsi0": config["scsi0"].replace("vm-9014", "vm-9017").replace("MANUS-TN-9014", "MANUS-TN-9017"),
+                    "smbios1": "uuid=22222222-3333-4444-5555-666666666666",
+                    "net0": "virtio=02:11:22:33:44:55,bridge=vmbr0,firewall=1,link_down=1",
+                    "boot": "order=scsi0",
+                }
+            )
+            state = {
+                "schema": "truenas-provision-clone/v1",
+                "phase": "identity_prepared",
+                "vmid": 9017,
+                "source_vmid": 9014,
+                "bridge": "vmbr0",
+                "iso_volume": "cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                "target": {
+                    "vmid": 9017,
+                    "name": config["name"],
+                    "uuid": "22222222-3333-4444-5555-666666666666",
+                    "mac": "02:11:22:33:44:55",
+                    "serial": "MANUS-TN-9017",
+                    "config": config,
+                },
+            }
+            path = work / "state.json"
+            MODULE.atomic_write_json(path, state)
+            fake = FakeRunner()
+            fake.configs[9017] = config
+            with mock.patch.object(MODULE, "_ensure_root"):
+                with self.assertRaises(MODULE.StateError):
+                    MODULE.run_offline(str(path), apply=True, console_ready=True, runner=fake)
+            self.assertFalse(any(call[0] == "qm_set" for call in fake.calls))
+
+    def test_state_identity_mismatch_is_refused_before_mutation(self):
+        config = source_config()
+        config.pop("template")
+        config.update(
+            {
+                "name": "truenas-provision-test-9017",
+                "scsi0": config["scsi0"].replace("vm-9014", "vm-9017").replace("MANUS-TN-9014", "MANUS-TN-9017"),
+                "smbios1": "uuid=22222222-3333-4444-5555-666666666666",
+                "net0": "virtio=02:11:22:33:44:55,bridge=vmbr0,firewall=1,link_down=1",
+            }
+        )
+        state = {
+            "schema": "truenas-provision-clone/v1",
+            "phase": "identity_prepared",
+            "vmid": 9017,
+            "bridge": "vmbr0",
+            "target": {
+                "vmid": 9017,
+                "name": config["name"],
+                "uuid": "33333333-4444-5555-6666-777777777777",
+                "mac": "02:11:22:33:44:55",
+                "serial": "MANUS-TN-9017",
+                "config": config,
+            },
+        }
+        with self.assertRaises(MODULE.StateError):
+            MODULE.validate_owned_state(state, config)
+
+
+class DryRunAndStateTests(unittest.TestCase):
+    def test_plan_calls_no_external_commands_and_emits_deterministic_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request_path = Path(directory) / "request.json"
+            request_path.write_text(json.dumps(REQUEST), encoding="utf-8")
+            with mock.patch.object(MODULE.subprocess, "run", side_effect=AssertionError("external command")):
+                rc = MODULE.main(
+                    [
+                        "plan",
+                        "--request",
+                        str(request_path),
+                        "--bridge",
+                        "vmbr0",
+                        "--storage",
+                        "cephfs-lvm",
+                        "--iso-volume",
+                        "cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                        "--tools-storage",
+                        "cephfs",
+                        "--work-dir",
+                        str(Path(directory) / "work"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+
+    def test_apply_network_requires_cli_apply_flag_before_calling_runner(self):
+        with mock.patch.object(MODULE, "run_network") as run_network, mock.patch.object(MODULE, "_emit"):
+            rc = MODULE.main(["apply-network", "--state", "/tmp/does-not-matter.json", "--console-ready"])
+        self.assertEqual(rc, 1)
+        run_network.assert_not_called()
+
+    def test_offline_success_shuts_down_removes_official_iso_atomically_and_records_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, state_path, runner, config = console_fixture(
+                root, phase="tools_attached", official_iso=True
+            )
+            report = work / "offline-report.json"
+            output = framed_guest_result(
+                {"result": "success", "status": "ok"}, "MANUS_OFFLINE_RC_"
+            )
+            original_run = runner.run
+
+            def shutdown_and_run(args, **kwargs):
+                if list(args[:2]) == ["qm", "shutdown"]:
+                    runner.statuses[9017] = "status: stopped"
+                return original_run(args, **kwargs)
+
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_console_run", return_value=output
+            ) as console, mock.patch.object(
+                runner, "run", side_effect=shutdown_and_run
+            ):
+                result = MODULE.run_offline(
+                    str(state_path),
+                    apply=True,
+                    console_ready=True,
+                    report_path=str(report),
+                    serial_shell=True,
+                    runner=runner,
+                )
+
+            self.assertEqual(result["result"], "offline_success")
+            self.assertEqual(result["phase"], "identity_prepared")
+            self.assertEqual(console.call_args.kwargs["serial_shell"], True)
+            self.assertIn(
+                ("run", ["qm", "shutdown", "9017", "--timeout", "120"]),
+                runner.calls,
+            )
+            self.assertIn(
+                (
+                    "run",
+                    ["qm", "set", "9017", "--delete", "ide2", "--boot", "order=scsi0"],
+                ),
+                runner.calls,
+            )
+            self.assertEqual(runner.statuses[9017], "status: stopped")
+            self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["result"], "success")
+            self.assertEqual(Path(result["raw_output"]).read_text(encoding="utf-8"), output)
+            saved = MODULE.read_state(state_path)
+            self.assertEqual(saved["phase"], "identity_prepared")
+            self.assertEqual(saved["output"]["offline_report"], str(report))
+            self.assertTrue(Path(saved["output"]["offline_raw"]).is_file())
+            self.assertNotIn("ide2", runner.configs[9017])
+            self.assertEqual(runner.configs[9017]["boot"], "order=scsi0")
+
+    def test_network_verify_success_records_report_raw_and_forwards_serial_shell(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work, state_path, runner, config = console_fixture(
+                Path(directory), phase="identity_prepared"
+            )
+            digest = MODULE.read_state(state_path)["manifest_sha256"]
+            before = dict(config)
+            report = work / "network-verify-report.json"
+            output = framed_guest_result(
+                {"result": "verify_ok", "status": "ok", "manifestsha": digest},
+                "MANUS_NETWORK_RC=",
+            )
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_console_run", return_value=output
+            ) as console:
+                result = MODULE.run_network(
+                    str(state_path),
+                    mode="verify",
+                    console_ready=True,
+                    report_path=str(report),
+                    serial_shell=True,
+                    runner=runner,
+                )
+
+            self.assertEqual(result["result"], "network_verified")
+            self.assertEqual(result["phase"], "identity_prepared")
+            self.assertEqual(console.call_args.kwargs["serial_shell"], True)
+            self.assertEqual(console.call_args.args[1], MODULE._network_command(9017, "verify"))
+            self.assertEqual(runner.configs[9017], before)
+            self.assertFalse(any(call[0] == "qm_set" for call in runner.calls))
+            self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["result"], "verify_ok")
+            self.assertEqual(Path(result["raw_output"]).read_text(encoding="utf-8"), output)
+            saved = MODULE.read_state(state_path)
+            self.assertEqual(saved["phase"], "identity_prepared")
+            self.assertTrue(Path(saved["output"]["network_raw"]).is_file())
+
+    def test_network_verify_manifest_mismatch_refuses_without_nic_or_phase_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work, state_path, runner, config = console_fixture(
+                Path(directory), phase="identity_prepared"
+            )
+            before = dict(config)
+            output = framed_guest_result(
+                {"result": "verify_ok", "status": "ok", "manifestsha": "b" * 64},
+                "MANUS_NETWORK_RC=",
+            )
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_console_run", return_value=output
+            ), mock.patch.object(MODULE, "_network_failure_disable") as disable:
+                with self.assertRaises(MODULE.GuestOutputError):
+                    MODULE.run_network(
+                        str(state_path),
+                        mode="verify",
+                        console_ready=True,
+                        serial_shell=True,
+                        runner=runner,
+                    )
+
+            self.assertEqual(runner.configs[9017], before)
+            self.assertFalse(any(call[0] == "qm_set" for call in runner.calls))
+            disable.assert_not_called()
+            saved = MODULE.read_state(state_path)
+            self.assertEqual(saved["phase"], "identity_prepared")
+            self.assertTrue(Path(saved["output"]["network_raw"]).is_file())
+
+    def test_network_accepts_no_op_and_rejects_stale_manifest_hash_with_raw_evidence(self):
+        digest = "a" * 64
+        config = {
+            "name": "truenas-truenas-provision-test-9017",
+            "scsi0": "cephfs-lvm:vm-9017-disk-0,size=32G,serial=MANUS-TN-9017",
+            "efidisk0": "cephfs-lvm:vm-9017-disk-0,efitype=4m",
+            "net0": "virtio=02:11:22:33:44:55,bridge=vmbr0,link_down=0",
+            "boot": "order=scsi0",
+            "agent": "enabled=0",
+            "onboot": "0",
+            "serial0": "socket",
+            "smbios1": "uuid=22222222-3333-4444-5555-666666666666",
+        }
+
+        def state_for(work):
+            return {
+                "schema": "truenas-provision-clone/v1",
+                "phase": "identity_prepared",
+                "vmid": 9017,
+                "bridge": "vmbr0",
+                "manifest_sha256": digest,
+                "tools_iso": {"volume": "cephfs:iso/tools.iso", "sha256": "b" * 64},
+                "target": {
+                    "vmid": 9017,
+                    "name": config["name"],
+                    "uuid": "22222222-3333-4444-5555-666666666666",
+                    "mac": "02:11:22:33:44:55",
+                    "serial": "MANUS-TN-9017",
+                    "config": config,
+                },
+                "output": {},
+            }
+
+        def framed(result):
+            return (
+                "MANUS_BOOTSTRAP_BEGIN\n"
+                + json.dumps(result)
+                + "\nMANUS_BOOTSTRAP_END\nMANUS_NETWORK_RC=0"
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            work.mkdir()
+            state_path = work / "state.json"
+            state = state_for(work)
+            MODULE.atomic_write_json(state_path, state)
+            runner = FakeRunner()
+            runner.configs[9017] = config
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_state_and_config", return_value=(state, config)
+            ), mock.patch.object(MODULE, "verify_tools_iso_unchanged"), mock.patch.object(
+                MODULE, "_require_running"
+            ), mock.patch.object(
+                MODULE,
+                "_console_run",
+                return_value=framed({"result": "no_op", "status": "ok", "manifestsha": digest}),
+            ):
+                result = MODULE.run_network(
+                    str(state_path),
+                    mode="apply",
+                    restricted_network=True,
+                    console_ready=True,
+                    runner=runner,
+                )
+            self.assertEqual(result["result"], "network_applied")
+            saved = MODULE.read_state(state_path)
+            self.assertEqual(saved["phase"], "network_applied")
+            self.assertEqual(saved["output"]["network_raw"].split("/")[-1], "network-apply-serial-9017.log")
+            self.assertEqual(Path(saved["output"]["network_raw"]).stat().st_mode & 0o777, 0o600)
+
+            state = state_for(work)
+            state["phase"] = "identity_prepared"
+            MODULE.atomic_write_json(state_path, state)
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_state_and_config", return_value=(state, config)
+            ), mock.patch.object(MODULE, "verify_tools_iso_unchanged"), mock.patch.object(
+                MODULE, "_require_running"
+            ), mock.patch.object(
+                MODULE,
+                "_console_run",
+                return_value=framed({"result": "success_apply", "status": "ok", "manifestsha": "c" * 64}),
+            ), mock.patch.object(MODULE, "_network_failure_disable") as disable:
+                with self.assertRaises(MODULE.GuestOutputError):
+                    MODULE.run_network(
+                        str(state_path),
+                        mode="apply",
+                        restricted_network=True,
+                        console_ready=True,
+                        runner=runner,
+                    )
+            disable.assert_called_once()
+            failed = MODULE.read_state(state_path)
+            self.assertEqual(failed["phase"], "failed")
+            self.assertTrue(Path(failed["output"]["network_raw"]).is_file())
+
+    def test_prepare_failure_preserves_partial_resource_and_atomic_error_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            iso = root / "official.iso"
+            iso.write_bytes(b"official placeholder")
+            fake = FakeRunner(fail_clone=True)
+            fake.iso = iso
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(MODULE, "_check_dependencies"), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ):
+                with self.assertRaises(MODULE.CommandError):
+                    MODULE._run_prepare(
+                        REQUEST,
+                        bridge="vmbr0",
+                        storage="cephfs-lvm",
+                        iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                        tools_storage="cephfs",
+                        work_dir=str(work),
+                        runner=fake,
+                        pve_config_root=str(root / "pve"),
+                        apply=True,
+                    )
+            state = MODULE.read_state(work / "state.json")
+            self.assertEqual(state["phase"], "failed")
+            self.assertIn("clone", state["error"]["message"])
+            self.assertFalse(any(call[0] == "destroy" for call in fake.calls))
+            self.assertFalse(any(call[0] == "qm_set" for call in fake.calls))
+            self.assertEqual((work / "state.json").stat().st_mode & 0o777, 0o600)
+
+    def test_full_prepare_uses_requested_bridge_after_clone_and_attaches_all_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            iso = root / "official.iso"
+            iso.write_bytes(b"official placeholder")
+            fake = FakeRunner()
+            fake.iso = iso
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ), mock.patch.object(
+                MODULE.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+            ):
+                result = MODULE._run_prepare(
+                    REQUEST,
+                    bridge="vmbr0",
+                    storage="cephfs-lvm",
+                    iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                    tools_storage="cephfs",
+                    work_dir=str(work),
+                    runner=fake,
+                    pve_config_root=str(root / "pve"),
+                    apply=True,
+                )
+            self.assertEqual(result["phase"], "tools_attached")
+            self.assertTrue(any(call[0] == "run" and call[1][:2] == ["qm", "clone"] for call in fake.calls))
+            qm_sets = [call for call in fake.calls if call[0] == "qm_set"]
+            self.assertEqual(
+                [call[2] for call in qm_sets],
+                ["--smbios1", "--net0", "--scsi0", "--onboot", "--agent", "--serial0", "--ide2", "--ide3", "--boot"],
+            )
+            target = fake.configs[9017]
+            self.assertIn("vm-9017", target["scsi0"])
+            self.assertEqual(MODULE._get_bridge(target), "vmbr0")
+            self.assertEqual(target["ide2"].split(",", 1)[0], "cephfs:iso/TrueNAS-SCALE-25.10.8.iso")
+            self.assertEqual(target["ide3"].split(",", 1)[0], "cephfs:iso/truenas-provision-9017-" + target["ide3"].split("truenas-provision-9017-", 1)[1].split(",", 1)[0])
+            saved = MODULE.read_state(work / "state.json")
+            self.assertEqual(saved["phase"], "tools_attached")
+            self.assertIsNone(saved["error"])
+
+    def test_resume_cloned_recovers_without_clone_and_records_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            iso = root / "official.iso"
+            iso.write_bytes(b"official placeholder")
+            fake = FakeRunner(fail_qm_set=True)
+            fake.iso = iso
+            patches = [
+                mock.patch.object(MODULE, "_ensure_root"),
+                mock.patch.object(MODULE, "_check_dependencies"),
+                mock.patch.object(MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256),
+                mock.patch.object(
+                    MODULE.shutil,
+                    "which",
+                    side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+                ),
+            ]
+            with patches[0], patches[1], patches[2], patches[3]:
+                with self.assertRaises(MODULE.CommandError):
+                    MODULE._run_prepare(
+                        REQUEST,
+                        bridge="vmbr0",
+                        storage="cephfs-lvm",
+                        iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                        tools_storage="cephfs",
+                        work_dir=str(work),
+                        runner=fake,
+                        pve_config_root=str(root / "pve"),
+                        apply=True,
+                    )
+                failed = MODULE.read_state(work / "state.json")
+                self.assertEqual(failed["phase"], "failed")
+                fake.fail_qm_set = False
+                fake.calls.clear()
+                result = MODULE._run_prepare(
+                    REQUEST,
+                    bridge="vmbr0",
+                    storage="cephfs-lvm",
+                    iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                    tools_storage="cephfs",
+                    work_dir=str(work),
+                    runner=fake,
+                    pve_config_root=str(root / "pve"),
+                    apply=True,
+                    resume_cloned=True,
+                )
+            self.assertEqual(result["phase"], "tools_attached")
+            self.assertFalse(any(call[0] == "run" and call[1][:2] == ["qm", "clone"] for call in fake.calls))
+            self.assertTrue(any(call[0] == "qm_set" for call in fake.calls))
+            recovered = MODULE.read_state(work / "state.json")
+            self.assertEqual(recovered["phase"], "tools_attached")
+            self.assertIsNone(recovered["error"])
+            self.assertTrue(recovered.get("resume_utc"))
+
+    def test_resume_cloned_rejects_changed_config_forbidden_phase_and_any_iso(self):
+        def make_failed(root, work, fake, iso):
+            fake.iso = iso
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ):
+                with self.assertRaises(MODULE.CommandError):
+                    MODULE._run_prepare(
+                        REQUEST,
+                        bridge="vmbr0",
+                        storage="cephfs-lvm",
+                        iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                        tools_storage="cephfs",
+                        work_dir=str(work),
+                        runner=fake,
+                        pve_config_root=str(root / "pve"),
+                        apply=True,
+                    )
+
+        def try_resume(root, work, fake):
+            fake.calls.clear()
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ):
+                with self.assertRaises(MODULE.StateError):
+                    MODULE._run_prepare(
+                        REQUEST,
+                        bridge="vmbr0",
+                        storage="cephfs-lvm",
+                        iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                        tools_storage="cephfs",
+                        work_dir=str(work),
+                        runner=fake,
+                        pve_config_root=str(root / "pve"),
+                        apply=True,
+                        resume_cloned=True,
+                    )
+            self.assertFalse(any(call[0] == "run" and call[1][:2] == ["qm", "clone"] for call in fake.calls))
+            self.assertFalse(any(call[0] == "qm_set" for call in fake.calls))
+
+        for mutation in ("config", "identity_prepared", "network_applied", "ide2", "ide3"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                work = root / "work"
+                iso = root / "official.iso"
+                iso.write_bytes(b"official placeholder")
+                fake = FakeRunner(fail_qm_set=True)
+                make_failed(root, work, fake, iso)
+                if mutation == "config":
+                    fake.configs[9017]["agent"] = "enabled=1"
+                else:
+                    state_path = work / "state.json"
+                    state = MODULE.read_state(state_path)
+                    if mutation in {"identity_prepared", "network_applied"}:
+                        state["phase"] = mutation
+                    else:
+                        fake.configs[9017][mutation] = "cephfs:iso/forbidden.iso,media=cdrom"
+                        state["target"]["config"] = dict(fake.configs[9017])
+                    MODULE.atomic_write_json(state_path, state)
+                try_resume(root, work, fake)
+
+    def test_resume_cloned_without_apply_is_dry_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = FakeRunner()
+            result = MODULE._run_prepare(
+                REQUEST,
+                bridge="vmbr0",
+                storage="cephfs-lvm",
+                iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                tools_storage="cephfs",
+                work_dir=str(Path(directory) / "work"),
+                runner=fake,
+                resume_cloned=True,
+                apply=False,
+            )
+            self.assertEqual(result["result"], "plan")
+            self.assertEqual(fake.calls, [])
+
+    def test_aux_iso_snapshot_contains_exact_identity_and_all_hashes(self):
+        manifest = MODULE.materialize_manifest(
+            MODULE.normalize_request(REQUEST), "22222222-3333-4444-5555-666666666666", "02:11:22:33:44:55"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            fake = FakeRunner()
+            fake.iso = Path(directory) / "unused"
+            with mock.patch.object(MODULE.shutil, "which", side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None):
+                output = MODULE.build_aux_iso(
+                    work_dir=work,
+                    vmid=9017,
+                    manifest=manifest,
+                    tools_storage="cephfs",
+                    runner=fake,
+                    token="deadbeef",
+                )
+            root = work / "iso-root"
+            identity = json.loads((root / "identity.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(identity), {"vmid", "product_uuid", "bootdisk_serial"})
+            self.assertEqual(json.loads((root / "network.json").read_text(encoding="utf-8")), manifest)
+            self.assertEqual(len((root / "SHA256SUMS").read_text(encoding="ascii").splitlines()), 5)
+            self.assertEqual(output["filename"], "truenas-provision-9017-deadbeef.iso")
+            self.assertIn(["xorriso", "-as", "mkisofs"], [call[1][:3] for call in fake.calls if call[0] == "run"])
+
+    def test_aux_iso_refuses_existing_output_without_overwrite(self):
+        manifest = MODULE.materialize_manifest(
+            MODULE.normalize_request(REQUEST), "22222222-3333-4444-5555-666666666666", "02:11:22:33:44:55"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            existing = Path(directory) / "existing.iso"
+            existing.write_bytes(b"keep")
+            fake = FakeRunner()
+            fake.pvesm_path = lambda volume: str(existing)
+            with mock.patch.object(MODULE.shutil, "which", return_value="/usr/bin/xorriso"):
+                with self.assertRaises(MODULE.RefusalError):
+                    MODULE.build_aux_iso(work_dir=work, vmid=9017, manifest=manifest, tools_storage="cephfs", runner=fake, token="deadbeef")
+            self.assertEqual(existing.read_bytes(), b"keep")
+
+    def test_aux_iso_uses_genisoimage_fallback_without_apt(self):
+        manifest = MODULE.materialize_manifest(
+            MODULE.normalize_request(REQUEST), "22222222-3333-4444-5555-666666666666", "02:11:22:33:44:55"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            fake = FakeRunner()
+            fake.iso = Path(directory) / "fallback.iso"
+            with mock.patch.object(
+                MODULE.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/genisoimage" if name == "genisoimage" else None,
+            ):
+                MODULE.build_aux_iso(
+                    work_dir=work,
+                    vmid=9017,
+                    manifest=manifest,
+                    tools_storage="cephfs",
+                    runner=fake,
+                    token="fadeb001",
+                )
+            self.assertTrue(any(call[0] == "run" and call[1][0] == "genisoimage" for call in fake.calls))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -31,6 +31,7 @@
 #   truenas-2510        Prepara VM TrueNAS Community Edition 25.10
 #   finalize-windows    Finaliza template Windows pós-instalação manual
 #   finalize-truenas    Finaliza template TrueNAS após confirmações explícitas
+#   provision-truenas   Provisiona full clone TrueNAS por fases e script nativo
 #   list                Lista os templates existentes
 #   version             Exibe a versão do Proxmox VE e QEMU detectados
 #   help                Exibe esta ajuda
@@ -130,6 +131,7 @@ show_help() {
     printf "  %-25s %s\n" "" ""
     printf "  %-25s %s\n" "finalize-windows <VMID>" "Finaliza template Windows após instalação"
     printf "  %-25s %s\n" "finalize-truenas <VMID>" "Finaliza TrueNAS com confirmações explícitas"
+    printf "  %-25s %s\n" "provision-truenas" "Provisiona clone TrueNAS por fases (use --help)"
     printf "  %-25s %s\n" "list" "Lista templates existentes no cluster"
     printf "  %-25s %s\n" "version" "Exibe versão do PVE e QEMU detectados"
     printf "  %-25s %s\n" "help" "Exibe esta mensagem de ajuda"
@@ -391,6 +393,10 @@ main() {
 
         finalize-truenas)
             finalize_truenas_template "$@"
+            ;;
+
+        provision-truenas)
+            python3 "${SCRIPT_DIR}/scripts/truenas-provision-clone.py" "$@"
             ;;
 
         list)

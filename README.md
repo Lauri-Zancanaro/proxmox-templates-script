@@ -156,8 +156,9 @@ Para cada instância, faça um **full clone** e siga a receita de
 serial único `MANUS-TN-ID` no `scsi0` sem trocar as opções do volume, SMBIOS/MAC
 novos verificados, ISO oficial em `ide2`, ISO auxiliar criada na
 `DEVWORKSTATION` em `ide3`, JSON exato por VM e personalização offline antes do
-primeiro boot. Não use **Clone GUI → boot direto**. O módulo não cria o clone e
-não instala o sistema automaticamente.
+primeiro boot. Não use **Clone GUI → boot direto**. O módulo `truenas-2510`
+não cria o clone e não instala o sistema automaticamente. O novo provisionador
+abaixo coordena a clonagem e o bootstrap de uma base já pré-instalada.
 
 Em 04/12/2026, a base pré-instalada `9014` foi finalizada em template no
 Proxmox VE 8.4.17. Os full clones `9015`/`9016` receberam preparação offline
@@ -180,6 +181,24 @@ As flags são afirmações operacionais do operador, não uma solicitação de n
 aprovação no Manus e não substituem a auditoria. O finalizador remove a ISO
 esperada, ajusta o boot e converte somente a VM autorizada em template; não
 inicia VMs, injeta credenciais, configura WebUI ou cria clones.
+
+### 6. Provisionar um clone TrueNAS com rede e hostname
+
+Use `./proxmox-templates.sh provision-truenas` para o fluxo explícito
+**full clone + identidade offline + script nativo `midclt`**. As fases são
+`plan`, `prepare`, `offline`, `apply-network` e `verify-network`; alterações
+exigem `--apply`. A primeira versão exige abertura do shell Linux no console
+por fase, não é Cloud-Init nem um hook de boot. A base permanece intacta.
+
+O [guia de provisionamento](docs/TRUENAS-PROVISIONING.md) contém o pedido JSON,
+comandos completos, pré-checagens, guards, gerência restrita, rollback de
+interface com compensação explícita de DNS/hostname/domínio e verificação
+após reboot. Testes locais não substituem homologação real de rede.
+
+Em05/12/2026, o novo full clone9017 validou `success_apply`, `no_op` e
+`verify_ok` após reboot, com identidade/rede persistentes e origem intacta.
+Houve recuperações assistidas documentadas; o fluxo completo corrigido ainda
+não foi repetido do início sem assistência e não é uma homologação one-click.
 
 ## Utilizando os Templates Criados
 
@@ -241,6 +260,7 @@ Este projeto inclui um workflow do GitHub Actions (`.github/workflows/shellcheck
 | [docs/UBUNTU-2004-TEMPLATE.md](docs/UBUNTU-2004-TEMPLATE.md) | Guia do template Ubuntu 20.04, checksum, Cloud-Init e clonagem |
 | [docs/WINDOWS-TEMPLATES.md](docs/WINDOWS-TEMPLATES.md) | Guia completo para criação de templates Windows Server (Cloudbase-Init, Sysprep, troubleshooting) |
 | [docs/TRUENAS-COMMUNITY-EDITION-25.10.md](docs/TRUENAS-COMMUNITY-EDITION-25.10.md) | Fluxo TrueNAS 25.10, base manual, isolamento, identidade e finalização |
+| [docs/TRUENAS-PROVISIONING.md](docs/TRUENAS-PROVISIONING.md) | Provisionador full clone + midclt, rede por manifesto, console assistido e resultados reais |
 | [docs/TESTING_GUIDE.md](docs/TESTING_GUIDE.md) | Guia de pré-flight, homologação, clone e validação segura antes do deploy |
 
 ## Referências

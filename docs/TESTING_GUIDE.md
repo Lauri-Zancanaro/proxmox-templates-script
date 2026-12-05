@@ -194,3 +194,9 @@ bash tests/test-windows.sh
 ```
 
 A mesma suíte é executada pelo GitHub Actions em pushes e pull requests relevantes.
+
+## Provisionador TrueNAS: testes adicionais
+
+Para `provision-truenas`, use a versão atual de `main`, não a tag histórica v1.6.0. Execute `python3 tests/test-truenas-bootstrap.py` e `python3 tests/test-truenas-provision.py`; ambos usam mocks e não alteram o cluster. O [guia dedicado](TRUENAS-PROVISIONING.md) descreve o fluxo assistido por console e os argumentos de cada fase.
+
+A homologação real exige um novo full clone pristine, identidade offline antes do primeiro boot, bootstrap por `midclt`, IP/CIDR/rota/DNS/hostname nativos correspondentes ao manifesto, conexão TCP no ambiente restrito, persistência após reboot e segunda aplicação `no_op` sem mudanças. Confirme hash do manifesto e resultados de verificação; não confunda os65 checks anteriores de9015/9016 com teste de rede. A origem deve continuar template/stopped e nenhuma rede do host, serviço de cluster ou VM preexistente deve ser alterada. Não repetir personalização offline nem destruir automaticamente um clone parcial ao falhar.
