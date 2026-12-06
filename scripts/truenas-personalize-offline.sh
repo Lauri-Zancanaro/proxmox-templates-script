@@ -6,7 +6,7 @@ IFS=$'\n\t'
 umask 077
 
 ORIGINAL_ARGS=("$@")
-readonly SCRIPT_VERSION="2026-12-05.offline-clone.v3"
+readonly SCRIPT_VERSION="2026-12-06.offline-clone.v4"
 readonly POOL_NAME="boot-pool"
 readonly EXPECTED_ROOT_DS="boot-pool/ROOT/25.10.8"
 readonly EXPECTED_FACTORY_DB_SHA256="744f2b2766d4175c721641319b20cd5fc683d3f37c4299eee0c3801c5e1ef376"
@@ -24,8 +24,11 @@ NO_AUDIT=0
 VMID=""
 PRODUCT_UUID=""
 BOOT_SERIAL=""
+DATADISK_SERIAL=""
 BOOT_DEV=""
 BOOT_DISK_NAME=""
+DATA_DEV=""
+DATA_DISK_NAME=""
 BOOT_POOL_PARTITION=""
 ESP_DEV=""
 IMPORT_DIR=""
@@ -78,8 +81,11 @@ Uso:
 
 O arquivo de entrada aceita exatamente:
   {"vmid":9015,"product_uuid":"<DMI product_uuid>","bootdisk_serial":"MANUS-TN-9015"}
+ou, para o template com disco de dados vazio:
+  {"vmid":9015,"product_uuid":"<DMI product_uuid>","bootdisk_serial":"MANUS-TN-9015","datadisk_serial":"MANUS-TN-DATA-9015"}
 
---apply exige root, ISO/rescue offline, exatamente um disco TYPE=disk de 32 GiB,
+--apply exige root, ISO/rescue offline, exatamente um disco TYPE=disk de 32 GiB
+sem datadisk_serial, ou exatamente dois discos TYPE=disk de 32 GiB com datadisk_serial,
   boot-pool não importado, sentinel data/first-boot e banco factory pristine;
   o único ssh_privatekey legado aceito é o default cifrado do release/hash fixado.
 Não há --force: qualquer imagem ambígua/configurada aborta.
@@ -203,7 +209,9 @@ emit_audit() {
   AUDIT_VMID="$VMID" \
   AUDIT_PRODUCT_UUID="$PRODUCT_UUID" \
   AUDIT_BOOT_SERIAL="$BOOT_SERIAL" \
+  AUDIT_DATA_SERIAL="$DATADISK_SERIAL" \
   AUDIT_BOOT_DEV="$BOOT_DEV" \
+  AUDIT_DATA_DEV="$DATA_DEV" \
   AUDIT_ESP_DEV="$ESP_DEV" \
   AUDIT_ROOT_DS="$ROOT_DS" \
   AUDIT_OLD_POOL_GUID="$OLD_POOL_GUID" \
@@ -252,10 +260,12 @@ record = {
         "vmid": integer_or_none("AUDIT_VMID"),
         "product_uuid": val("AUDIT_PRODUCT_UUID"),
         "bootdisk_serial": val("AUDIT_BOOT_SERIAL"),
+        "datadisk_serial": val("AUDIT_DATA_SERIAL"),
     },
     "device_scope": {
         "pool": "boot-pool",
         "boot_device": val("AUDIT_BOOT_DEV"),
+        "data_device": val("AUDIT_DATA_DEV"),
         "efi_partition": val("AUDIT_ESP_DEV"),
         "root_dataset": val("AUDIT_ROOT_DS"),
         "imported_by_this_run": os.environ.get("AUDIT_IMPORTED") == "1",
@@ -344,9 +354,10 @@ except Exception as exc:
 
 if not isinstance(obj, dict):
     raise SystemExit("input deve ser um objeto JSON")
-expected = {"vmid", "product_uuid", "bootdisk_serial"}
-if set(obj) != expected:
-    raise SystemExit(f"input deve conter exatamente {sorted(expected)}; recebido {sorted(obj)}")
+required = {"vmid", "product_uuid", "bootdisk_serial"}
+allowed = required | {"datadisk_serial"}
+if not required <= set(obj) or set(obj) - allowed:
+    raise SystemExit(f"input deve conter {sorted(required)} e somente datadisk_serial opcional; recebido {sorted(obj)}")
 
 vmid = obj["vmid"]
 if isinstance(vmid, bool) or not isinstance(vmid, int) or not (1 <= vmid <= 999999999):
@@ -363,22 +374,32 @@ expected_serial = f"MANUS-TN-{vmid}"
 if not isinstance(serial, str) or serial != expected_serial:
     raise SystemExit(f"bootdisk_serial deve ser exatamente {expected_serial}")
 
+datadisk_serial = obj.get("datadisk_serial")
+if datadisk_serial is not None:
+    expected_data_serial = f"MANUS-TN-DATA-{vmid}"
+    if not isinstance(datadisk_serial, str) or datadisk_serial != expected_data_serial:
+        raise SystemExit(f"datadisk_serial deve ser exatamente {expected_data_serial}")
+
 # Tab-separated output is safe because all accepted fields exclude tabs/newlines.
-print(f"{vmid}\t{product_uuid.lower()}\t{serial}")
+print(f"{vmid}\t{product_uuid.lower()}\t{serial}\t{datadisk_serial or ''}")
 PY
 )" || die "input rejeitado"
-IFS=$'\t' read -r VMID PRODUCT_UUID BOOT_SERIAL <<< "$INPUT_FIELDS"
+IFS=$'\t' read -r VMID PRODUCT_UUID BOOT_SERIAL DATADISK_SERIAL <<< "$INPUT_FIELDS"
 AUDIT_PATH="${AUDIT_PATH%.json}-${VMID}.json"
 
 if [[ "$VALIDATE_INPUT_ONLY" == 1 ]]; then
   ACTION="input_validated_only"
-  printf '{"ok":true,"schema":"truenas-offline-clone-input/v1","vmid":%s,"product_uuid":"%s","bootdisk_serial":"%s"}\n' "$VMID" "$PRODUCT_UUID" "$BOOT_SERIAL"
+  if [[ -n "$DATADISK_SERIAL" ]]; then
+    printf '{"ok":true,"schema":"truenas-offline-clone-input/v1","vmid":%s,"product_uuid":"%s","bootdisk_serial":"%s","datadisk_serial":"%s"}\n' "$VMID" "$PRODUCT_UUID" "$BOOT_SERIAL" "$DATADISK_SERIAL"
+  else
+    printf '{"ok":true,"schema":"truenas-offline-clone-input/v1","vmid":%s,"product_uuid":"%s","bootdisk_serial":"%s"}\n' "$VMID" "$PRODUCT_UUID" "$BOOT_SERIAL"
+  fi
   exit 0
 fi
 
 ACTION="preflight"
 [[ "$EUID" -eq 0 ]] || die "--apply requer root"
-for command_name in zpool zfs mount umount mountpoint lsblk udevadm sha256sum od chroot find python3; do
+for command_name in zpool zfs mount umount mountpoint lsblk udevadm wipefs findmnt sha256sum od chroot find python3; do
   command -v "$command_name" >/dev/null 2>&1 || die "comando ausente: $command_name"
 done
 python3 -c 'import sqlite3' >/dev/null 2>&1 || die "python3 sem módulo sqlite3"
@@ -391,14 +412,6 @@ ACTUAL_PRODUCT_UUID="$(tr -d '[:space:]' < /sys/class/dmi/id/product_uuid | tr '
 ZPOOL_HELP="$(zpool --help 2>&1 || true)"
 grep -qw reguid <<< "$ZPOOL_HELP" || die "zpool reguid não é suportado por este ambiente; abortando"
 
-# The ISO may expose the CD as TYPE=rom and loop devices; only one TYPE=disk is accepted.
-mapfile -t ALL_DISKS < <(lsblk -dnro PATH,TYPE | awk '$2 == "disk" {print $1}')
-[[ "${#ALL_DISKS[@]}" -eq 1 ]] || die "escopo inseguro: esperado exatamente um disco TYPE=disk; encontrados ${#ALL_DISKS[@]}"
-BOOT_DISK_NAME="$(basename -- "${ALL_DISKS[0]}")"
-BOOT_DEV="${ALL_DISKS[0]}"
-DISK_BYTES="$(lsblk -bdno SIZE "$BOOT_DEV" | tr -d '[:space:]')"
-[[ "$DISK_BYTES" == "$EXPECTED_DISK_BYTES" ]] || die "disco não é exatamente 32 GiB: $BOOT_DEV (${DISK_BYTES} bytes)"
-
 get_disk_serial() {
   local dev="$1" props serial_short serial_full sys_serial
   props="$(udevadm info --query=property --name="$dev" 2>/dev/null || true)"
@@ -407,8 +420,59 @@ get_disk_serial() {
   sys_serial="$(cat "/sys/class/block/$(basename -- "$dev")/device/serial" 2>/dev/null || true)"
   printf '%s\n' "$serial_short" "$serial_full" "$sys_serial" | awk 'NF {print; exit}'
 }
-ACTUAL_SERIAL="$(get_disk_serial "$BOOT_DEV")"
-[[ "$ACTUAL_SERIAL" == "$BOOT_SERIAL" ]] || die "serial do disco não confere (input=$BOOT_SERIAL atual=$ACTUAL_SERIAL)"
+
+# The ISO may expose the CD as TYPE=rom and loop devices.  The input selects
+# the boot/data disks by exact serial; a missing/duplicate match is unsafe.
+DISK_TABLE="$(lsblk -dnro PATH,TYPE 2>/dev/null)" || die "não foi possível enumerar discos TYPE=disk"
+mapfile -t ALL_DISKS < <(awk '$2 == "disk" {print $1}' <<< "$DISK_TABLE")
+EXPECTED_DISK_COUNT=1
+[[ -n "$DATADISK_SERIAL" ]] && EXPECTED_DISK_COUNT=2
+[[ "${#ALL_DISKS[@]}" -eq "$EXPECTED_DISK_COUNT" ]] || die "escopo inseguro: esperado exatamente $EXPECTED_DISK_COUNT disco(s) TYPE=disk; encontrados ${#ALL_DISKS[@]}"
+
+declare -a BOOT_MATCHES=()
+declare -a DATA_MATCHES=()
+for disk in "${ALL_DISKS[@]}"; do
+  disk_bytes="$(lsblk -bdno SIZE "$disk" 2>/dev/null | tr -d '[:space:]')" || die "não foi possível consultar o tamanho de $disk"
+  [[ "$disk_bytes" =~ ^[0-9]+$ ]] || die "tamanho inválido para $disk"
+  [[ "$disk_bytes" == "$EXPECTED_DISK_BYTES" ]] || die "disco não é exatamente 32 GiB: $disk (${disk_bytes} bytes)"
+  disk_serial="$(get_disk_serial "$disk")"
+  [[ -n "$disk_serial" ]] || die "serial ausente ou ilegível para $disk"
+  [[ "$disk_serial" == "$BOOT_SERIAL" ]] && BOOT_MATCHES+=("$disk")
+  [[ -n "$DATADISK_SERIAL" && "$disk_serial" == "$DATADISK_SERIAL" ]] && DATA_MATCHES+=("$disk")
+done
+
+[[ "${#BOOT_MATCHES[@]}" -eq 1 ]] || die "serial de boot não identifica exatamente um disco (encontrados ${#BOOT_MATCHES[@]})"
+BOOT_DEV="${BOOT_MATCHES[0]}"
+BOOT_DISK_NAME="$(basename -- "$BOOT_DEV")"
+if [[ -n "$DATADISK_SERIAL" ]]; then
+  [[ "${#DATA_MATCHES[@]}" -eq 1 ]] || die "serial de dados não identifica exatamente um disco (encontrados ${#DATA_MATCHES[@]})"
+  DATA_DEV="${DATA_MATCHES[0]}"
+  DATA_DISK_NAME="$(basename -- "$DATA_DEV")"
+  [[ "$DATA_DEV" != "$BOOT_DEV" ]] || die "disco de dados não pode ser o disco de boot"
+
+  # The data disk is intentionally never imported, mounted, formatted, or
+  # passed to a mutating utility. Every probe must succeed and prove pristine.
+  DATA_TOPOLOGY="$(lsblk -nrpo NAME,TYPE,PKNAME "$DATA_DEV" 2>/dev/null)" || die "não foi possível inspecionar partições do disco de dados"
+  [[ -n "$DATA_TOPOLOGY" ]] || die "probe de partições do disco de dados vazia"
+  while IFS=$' \t' read -r node node_type parent extra; do
+    [[ -z "$extra" && "$node" == "$DATA_DEV" && "$node_type" == "disk" ]] || die "disco de dados possui partições ou topologia inesperada"
+  done <<< "$DATA_TOPOLOGY"
+
+  DATA_SIGNATURES="$(wipefs -n --noheadings --output TYPE "$DATA_DEV" 2>/dev/null)" || die "probe de assinaturas do disco de dados falhou"
+  [[ -z "$(tr -d '[:space:]' <<< "$DATA_SIGNATURES")" ]] || die "disco de dados possui assinatura existente"
+
+  if DATA_MOUNTS="$(findmnt -rn -S "$DATA_DEV" -o TARGET 2>/dev/null)"; then
+    [[ -z "$(tr -d '[:space:]' <<< "$DATA_MOUNTS")" ]] || die "disco de dados está montado"
+  else
+    findmnt_rc=$?
+    [[ "$findmnt_rc" -eq 1 ]] || die "probe de mounts do disco de dados falhou"
+  fi
+
+  DATA_HOLDERS_DIR="/sys/class/block/$DATA_DISK_NAME/holders"
+  [[ -d "$DATA_HOLDERS_DIR" ]] || die "não foi possível inspecionar holders do disco de dados"
+  DATA_HOLDERS="$(find "$DATA_HOLDERS_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null)" || die "probe de holders do disco de dados falhou"
+  [[ -z "$DATA_HOLDERS" ]] || die "disco de dados possui holders"
+fi
 
 if zpool list -H -o name 2>/dev/null | grep -Fxq "$POOL_NAME"; then
   die "$POOL_NAME já está importado; não operar em TrueNAS configurado/bootado"

@@ -28,6 +28,11 @@ assert_not_contains() {
 assert_contains 'readonly ZFS_PARTTYPE="6a898cc3-1dd2-11b2-99a6-080020736631"'
 assert_contains 'ZPOOL_HELP="$(zpool --help 2>&1 || true)"'
 assert_contains 'lsblk -nrpo NAME,TYPE,FSTYPE,PARTTYPE,PKNAME'
+assert_contains 'lsblk -nrpo NAME,TYPE,PKNAME "$DATA_DEV"'
+assert_contains 'wipefs -n --noheadings --output TYPE "$DATA_DEV"'
+assert_contains 'findmnt -rn -S "$DATA_DEV" -o TARGET'
+assert_contains 'DATA_HOLDERS_DIR="/sys/class/block/$DATA_DISK_NAME/holders"'
+assert_contains 'readonly SCRIPT_VERSION="2026-12-06.offline-clone.v4"'
 assert_contains 'IMPORT_LINK="$IMPORT_DIR/approved-boot-partition"'
 assert_contains 'VDEV_PARENT="${VDEV_PARENT##*/}"'
 assert_contains 'conn.execute("PRAGMA query_only=ON")'
@@ -80,6 +85,18 @@ for marker in ("private key", "password", "passphrase", "secretseed"):
     if marker in text:
         assert marker in ("password", "private key")
 PY
+
+cat >"$TMP/valid-data.json" <<'JSON'
+{"vmid":9015,"product_uuid":"11111111-2222-4333-8444-555555555555","bootdisk_serial":"MANUS-TN-9015","datadisk_serial":"MANUS-TN-DATA-9015"}
+JSON
+data_output="$("$SCRIPT" --input "$TMP/valid-data.json" --audit "$TMP/data-audit.json" --validate-input)"
+grep -Fq '"datadisk_serial":"MANUS-TN-DATA-9015"' <<<"$data_output"
+test -s "$TMP/data-audit-9015.json"
+
+cat >"$TMP/bad-data-serial.json" <<'JSON'
+{"vmid":9015,"product_uuid":"11111111-2222-4333-8444-555555555555","bootdisk_serial":"MANUS-TN-9015","datadisk_serial":"MANUS-TN-DATA-9016"}
+JSON
+if "$SCRIPT" --input "$TMP/bad-data-serial.json" --audit "$TMP/bad-data-audit.json" --validate-input >/dev/null 2>&1; then exit 1; fi
 
 cat >"$TMP/bad-serial.json" <<'JSON'
 {"vmid":9015,"product_uuid":"11111111-2222-4333-8444-555555555555","bootdisk_serial":"MANUS-TN-9016"}

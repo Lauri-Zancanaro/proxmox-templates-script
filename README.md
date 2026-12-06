@@ -43,6 +43,7 @@ A solução foi projetada de forma modular para facilitar a manutenção e escal
 *   **`scripts/windows-templates.sh`**: Lógica de criação para templates Windows Server.
 *   **`scripts/truenas-templates.sh`**: Preparação e finalização explícitas de uma base TrueNAS, sem Cloud-Init/APT, sem credenciais automáticas e sem criação automática de clones.
 *   **`scripts/truenas-personalize-offline.sh`** e **`scripts/truenas-audit-identity.py`**: personalização offline e auditoria por instância, executadas pelo operador a partir de uma ISO auxiliar conforme a receita dedicada.
+*   **`scripts/truenas-template-data-disk.py`**: utilitário separado e estreitamente guardado para acrescentar/verificar o disco de dados vazio da base `9014`; não cria pool, filesystem, mount, resize, boot ou clone.
 
 ## Pré-requisitos
 
@@ -144,21 +145,34 @@ separada de `all`, `linux` e dos loops de criação.
 ./proxmox-templates.sh truenas-2510
 ```
 
-Use o console Proxmox para instalar manualmente no único boot disk de 32 GiB.
+Use o console Proxmox para instalar manualmente no boot disk de 32 GiB, com EFI separada.
 A base começa com `onboot=0`, `firewall=1`, `link_down=1` e sem
 `ipconfig`; o DHCP padrão do guest não alcança a rede com o link desconectado.
 Ela deve permanecer sem primeiro boot do sistema instalado,
 sem autenticação/usuário administrativo (`auth=None`) e sem configuração
 inicial da WebUI. Desligue a ISO antes de qualquer boot normal da base.
 
+O módulo `truenas-2510` instala somente a base com boot + EFI. Depois da
+finalização, a operação host separada de 06/12/2026 acrescentou à base
+`9014` o `scsi1` vazio de 32 GiB no storage `cephfs-lvm` (RBD, pool
+`vm-data-simple`), serial `MANUS-TN-DATA-9014` e volume
+`base-9014-disk-2`. `scsi0`/EFI continuam com o boot de 32 GiB e a VM
+permanece `stopped`, `pristine` e `template`. Essa operação não criou pool,
+filesystem ou mount, não formatou o disco, não redimensionou nada e não criou
+clone; veja o utilitário restrito e a sequência obrigatória no guia de
+[provisionamento](docs/TRUENAS-PROVISIONING.md).
+
 Para cada instância, faça um **full clone** e siga a receita de
-[docs/TRUENAS-COMMUNITY-EDITION-25.10.md](docs/TRUENAS-COMMUNITY-EDITION-25.10.md):
-serial único `MANUS-TN-ID` no `scsi0` sem trocar as opções do volume, SMBIOS/MAC
-novos verificados, ISO oficial em `ide2`, ISO auxiliar criada na
-`DEVWORKSTATION` em `ide3`, JSON exato por VM e personalização offline antes do
+[docs/TRUENAS-PROVISIONING.md](docs/TRUENAS-PROVISIONING.md):
+serial único `MANUS-TN-ID` no `scsi0` sem trocar as opções do volume, e, quando
+a origem tiver `scsi1`, serial de dados `MANUS-TN-DATA-<VMID>` sem formatá-lo;
+SMBIOS/MAC novos verificados, ISO oficial em `ide2`, ISO auxiliar criada na
+etapa `prepare` no nó PVE em `ide3`, JSON exato por VM e personalização offline antes do
 primeiro boot. Não use **Clone GUI → boot direto**. O módulo `truenas-2510`
 não cria o clone e não instala o sistema automaticamente. O novo provisionador
-abaixo coordena a clonagem e o bootstrap de uma base já pré-instalada.
+abaixo coordena a clonagem e o bootstrap de uma base já pré-instalada. Ele
+aceita a origem em um destes layouts: boot `scsi0` de 32 GiB + EFI, ou esse
+mesmo layout mais `scsi1` vazio de 32 GiB.
 
 Em 04/12/2026, a base pré-instalada `9014` foi finalizada em template no
 Proxmox VE 8.4.17. Os full clones `9015`/`9016` receberam preparação offline
@@ -167,6 +181,12 @@ de identidade/boot aprovados. As chaves e identidades ficaram exclusivas por
 clone e persistiram após reboot. Os clones foram preservados desligados e
 isolados. Avisos auxiliares de console/Samba/IPA e limites de validação estão
 registrados no guia; isso não homologa NAS de produção, upgrades ou PVE 9.
+
+Em 06/12/2026, somente a operação host da base `9014` foi atualizada com o
+`scsi1` vazio descrito acima. Isso não é um teste E2E de duas unidades: os
+testes reais históricos de rede/admin (`9017` e `9019`) usaram a fonte boot +
+EFI de um disco. O tamanho final do disco de dados ainda não foi definido nem
+há resize homologado.
 
 Para novas bases, somente depois dos testes reais e da revisão operacional,
 execute a finalização:
@@ -181,6 +201,17 @@ As flags são afirmações operacionais do operador, não uma solicitação de n
 aprovação no Manus e não substituem a auditoria. O finalizador remove a ISO
 esperada, ajusta o boot e converte somente a VM autorizada em template; não
 inicia VMs, injeta credenciais, configura WebUI ou cria clones.
+
+Para conferir a operação host já registrada na base `9014` (somente no nó
+autorizado), use o utilitário separado:
+
+```bash
+python3 scripts/truenas-template-data-disk.py \
+  --vmid 9014 --storage cephfs-lvm --verify
+```
+
+Esse utilitário é específico de `DEFENSYS-DC`/`pve-eqx-sp4-02` e do storage
+RBD `vm-data-simple`; não o reutilize em outros clusters.
 
 ### 6. Provisionar um clone TrueNAS com rede e hostname
 
@@ -197,15 +228,24 @@ após reboot. Testes locais não substituem homologação real de rede.
 
 Em05/12/2026, o novo full clone9017 validou `success_apply`, `no_op` e
 `verify_ok` após reboot, com identidade/rede persistentes e origem intacta.
-Houve recuperações assistidas documentadas; o fluxo completo corrigido ainda
-não foi repetido do início sem assistência e não é uma homologação one-click.
+Houve recuperações assistidas documentadas; naquele registro o fluxo corrigido
+ainda não tinha sido repetido integralmente. A repetição posterior9019 concluiu
+as fases sem recuperação, mas continuou assistida por console e não one-click.
+
+O provisionamento deve ser concluído inteiro com os guards de 32 GiB intactos.
+Só depois do full clone/provisionamento completo se pode ampliar `scsi1`,
+conforme contrato operacional ainda pendente; somente depois desse resize
+externo se configura pool/dados. Resize durante `prepare`, `offline`,
+`apply-network`, `verify-network` ou outra fase protegida invalida guards e
+estado. Não trate isso como autorização para qualquer tamanho.
 
 ## Utilizando os Templates Criados
 
 Após a criação, você pode clonar rapidamente novas VMs a partir dos templates.
 As instruções genéricas abaixo são somente para os templates Linux/Windows.
-Para TrueNAS, siga a receita operacional dedicada; o clone precisa de serial,
-identidade e personalização offline antes do primeiro boot. Não use
+Para TrueNAS, siga a receita operacional dedicada; o clone precisa de serial
+de boot e, quando houver `scsi1`, serial de dados, identidade e personalização
+offline antes do primeiro boot. Não use
 **Clone GUI → boot direto** para TrueNAS.
 
 **Via Interface Web (GUI):**
@@ -260,7 +300,7 @@ Este projeto inclui um workflow do GitHub Actions (`.github/workflows/shellcheck
 | [docs/UBUNTU-2004-TEMPLATE.md](docs/UBUNTU-2004-TEMPLATE.md) | Guia do template Ubuntu 20.04, checksum, Cloud-Init e clonagem |
 | [docs/WINDOWS-TEMPLATES.md](docs/WINDOWS-TEMPLATES.md) | Guia completo para criação de templates Windows Server (Cloudbase-Init, Sysprep, troubleshooting) |
 | [docs/TRUENAS-COMMUNITY-EDITION-25.10.md](docs/TRUENAS-COMMUNITY-EDITION-25.10.md) | Fluxo TrueNAS 25.10, base manual, isolamento, identidade e finalização |
-| [docs/TRUENAS-PROVISIONING.md](docs/TRUENAS-PROVISIONING.md) | Provisionador full clone + midclt, rede por manifesto, console assistido e resultados reais |
+| [docs/TRUENAS-PROVISIONING.md](docs/TRUENAS-PROVISIONING.md) | Provisionador full clone + midclt, disco de dados opcional, rede por manifesto, console assistido e resultados reais |
 | [docs/TESTING_GUIDE.md](docs/TESTING_GUIDE.md) | Guia de pré-flight, homologação, clone e validação segura antes do deploy |
 
 ## Referências

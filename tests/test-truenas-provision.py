@@ -54,6 +54,12 @@ def source_config():
     }
 
 
+def source_config_with_data():
+    config = source_config()
+    config["scsi1"] = "cephfs-lvm:vm-9014-disk-1,discard=on,size=32G,serial=MANUS-TN-DATA-9014"
+    return config
+
+
 def qm_text(config, status="stopped"):
     lines = [f"{key}: {value}" for key, value in config.items()]
     return "status: " + status + "\n" + "\n".join(lines)
@@ -153,11 +159,11 @@ def framed_guest_result(result, rc_marker):
 
 
 class FakeRunner:
-    def __init__(self, *, fail_clone=False, fail_qm_set=False):
+    def __init__(self, *, fail_clone=False, fail_qm_set=False, source=None):
         self.calls = []
         self.fail_clone = fail_clone
         self.fail_qm_set = fail_qm_set
-        self.configs = {9014: source_config()}
+        self.configs = {9014: source or source_config()}
         self.statuses = {9014: "status: stopped"}
         self.iso = None
         self.aux_iso = None
@@ -189,7 +195,7 @@ class FakeRunner:
             clone.pop("template", None)
             clone["smbios1"] = "uuid=cd35e3ae-fa6e-479c-bcfc-fe46a44c39aa"
             clone["net0"] = clone["net0"].replace("02:aa:bb:cc:dd:ee", "02:ab:cd:ef:12:34")
-            for key in ("scsi0", "efidisk0"):
+            for key in ("scsi0", "scsi1", "efidisk0"):
                 if key in clone:
                     clone[key] = clone[key].replace(f"vm-{source_vmid}", f"vm-{target_vmid}")
             if "--name" in args:
@@ -283,6 +289,46 @@ class PureGuardTests(unittest.TestCase):
             MODULE.validate_only_serial_changed(source["scsi0"], bad, "MANUS-TN-9017")
         with self.assertRaises(MODULE.RefusalError):
             MODULE.validate_source_config({**source, "scsi1": source["scsi0"]}, 9014)
+
+    def test_optional_data_disk_requires_exact_serial_size_and_target_fingerprint(self):
+        source = source_config_with_data()
+        MODULE.validate_source_config(source, 9014)
+
+        target = dict(source)
+        target.pop("template")
+        target.update(
+            {
+                "name": "truenas-truenas-provision-test-9017",
+                "scsi0": target["scsi0"].replace("vm-9014", "vm-9017").replace(
+                    "MANUS-TN-9014", "MANUS-TN-9017"
+                ),
+                "scsi1": target["scsi1"].replace("vm-9014", "vm-9017").replace(
+                    "MANUS-TN-DATA-9014", "MANUS-TN-DATA-9017"
+                ),
+            }
+        )
+        MODULE.validate_target_config(
+            target,
+            vmid=9017,
+            name=target["name"],
+            data_serial="MANUS-TN-DATA-9017",
+        )
+        self.assertEqual(MODULE._get_disk_serial(target, "scsi1"), "MANUS-TN-DATA-9017")
+
+        for mutation in (
+            {"scsi1": target["scsi1"].replace("MANUS-TN-DATA-9017", "MANUS-TN-DATA-9018")},
+            {"scsi1": target["scsi1"].replace("size=32G", "size=31G")},
+            {"scsi1": target["scsi1"].replace("MANUS-TN-DATA-9017", "MANUS-TN-9017")},
+        ):
+            invalid = dict(target)
+            invalid.update(mutation)
+            with self.assertRaises(MODULE.StateError):
+                MODULE.validate_target_config(
+                    invalid,
+                    vmid=9017,
+                    name=target["name"],
+                    data_serial="MANUS-TN-DATA-9017",
+                )
 
     def test_media_attachment_guard_rejects_unexpected_topology_mutations(self):
         state, attached = media_attachment_fixture()
@@ -866,6 +912,52 @@ class DryRunAndStateTests(unittest.TestCase):
             self.assertEqual(saved["phase"], "tools_attached")
             self.assertIsNone(saved["error"])
 
+    def test_full_prepare_rekeys_optional_data_disk_and_bundles_its_serial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            iso = root / "official.iso"
+            iso.write_bytes(b"official placeholder")
+            fake = FakeRunner(source=source_config_with_data())
+            fake.iso = iso
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ), mock.patch.object(
+                MODULE.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+            ):
+                result = MODULE._run_prepare(
+                    REQUEST,
+                    bridge="vmbr0",
+                    storage="cephfs-lvm",
+                    iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                    tools_storage="cephfs",
+                    work_dir=str(work),
+                    runner=fake,
+                    pve_config_root=str(root / "pve"),
+                    apply=True,
+                )
+
+            self.assertEqual(result["phase"], "tools_attached")
+            target = fake.configs[9017]
+            self.assertEqual(MODULE._get_disk_serial(target, "scsi1"), "MANUS-TN-DATA-9017")
+            self.assertEqual(
+                target["scsi1"].split(",", 1)[0], "cephfs-lvm:vm-9017-disk-1"
+            )
+            data_calls = [
+                call
+                for call in fake.calls
+                if call == ("qm_set", 9017, "--scsi1", target["scsi1"])
+            ]
+            self.assertEqual(len(data_calls), 1)
+            saved = MODULE.read_state(work / "state.json")
+            self.assertEqual(saved["target"]["data_serial"], "MANUS-TN-DATA-9017")
+            identity = json.loads((work / "iso-root" / "identity.json").read_text(encoding="utf-8"))
+            self.assertEqual(identity["datadisk_serial"], "MANUS-TN-DATA-9017")
+
     def test_prepare_refuses_running_target_before_boot_normalization(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1066,6 +1158,38 @@ class DryRunAndStateTests(unittest.TestCase):
             self.assertEqual(len((root / "SHA256SUMS").read_text(encoding="ascii").splitlines()), 5)
             self.assertEqual(output["filename"], "truenas-provision-9017-deadbeef.iso")
             self.assertIn(["xorriso", "-as", "mkisofs"], [call[1][:3] for call in fake.calls if call[0] == "run"])
+
+    def test_aux_iso_includes_optional_data_serial_only_in_identity(self):
+        manifest = MODULE.materialize_manifest(
+            MODULE.normalize_request(REQUEST), "22222222-3333-4444-5555-666666666666", "02:11:22:33:44:55"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            fake = FakeRunner()
+            fake.iso = Path(directory) / "unused"
+            with mock.patch.object(MODULE.shutil, "which", side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None):
+                MODULE.build_aux_iso(
+                    work_dir=work,
+                    vmid=9017,
+                    manifest=manifest,
+                    tools_storage="cephfs",
+                    datadisk_serial="MANUS-TN-DATA-9017",
+                    runner=fake,
+                    token="deadfeed01",
+                )
+            identity = json.loads((work / "iso-root" / "identity.json").read_text(encoding="utf-8"))
+            self.assertEqual(identity["datadisk_serial"], "MANUS-TN-DATA-9017")
+            self.assertEqual(json.loads((work / "iso-root" / "network.json").read_text(encoding="utf-8")), manifest)
+            with self.assertRaises(MODULE.ProvisionError):
+                MODULE.build_aux_iso(
+                    work_dir=Path(directory) / "wrong-work",
+                    vmid=9017,
+                    manifest=manifest,
+                    tools_storage="cephfs",
+                    datadisk_serial="MANUS-TN-DATA-9018",
+                    runner=fake,
+                    token="badf00d1",
+                )
 
     def test_aux_iso_refuses_existing_output_without_overwrite(self):
         manifest = MODULE.materialize_manifest(

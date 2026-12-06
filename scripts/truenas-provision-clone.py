@@ -44,6 +44,7 @@ EXPECTED_ISO_SHA256 = "af5c8cea73d6258429aa0cad4b1a30732bd85db36b1ce9ce14a55be8f
 EXPECTED_ISO_NAME = "TrueNAS-SCALE-25.10.8.iso"
 EXPECTED_VERSION = "25.10.8"
 EXPECTED_SOURCE_SERIAL_PREFIX = "MANUS-TN-"
+EXPECTED_DATA_SERIAL_PREFIX = "MANUS-TN-DATA-"
 PLACEHOLDER_UUID = "00000000-0000-4000-8000-000000000001"
 PLACEHOLDER_MAC = "02:00:00:00:00:01"
 REQUEST_KEYS = frozenset(
@@ -400,7 +401,11 @@ def _with_option(value: str, key: str, replacement: str) -> str:
 
 
 def _get_serial(config: Mapping[str, str]) -> Optional[str]:
-    value = config.get("scsi0")
+    return _get_disk_serial(config, "scsi0")
+
+
+def _get_disk_serial(config: Mapping[str, str], key: str) -> Optional[str]:
+    value = config.get(key)
     if not value:
         return None
     _, options = _split_options(value)
@@ -457,13 +462,22 @@ def validate_source_config(config: Mapping[str, str], source_vmid: int) -> None:
     if config.get("scsi0") is None or _get_serial(config) != f"{EXPECTED_SOURCE_SERIAL_PREFIX}{source_vmid}":
         raise RefusalError("serial do scsi0 da source não confere")
     if _disk_size(config["scsi0"]) != "32G":
-        raise RefusalError("source precisa de scsi0 único de 32G")
+        raise RefusalError("source precisa de scsi0 de 32G")
     if "efidisk0" not in config:
         raise RefusalError("source precisa de efidisk0")
+    disk_keys = {key for key in config if _is_disk_key(key)}
+    if disk_keys not in ({"scsi0", "efidisk0"}, {"scsi0", "scsi1", "efidisk0"}):
+        raise RefusalError("source possui layout de discos não autorizado")
+    if "scsi1" in config:
+        expected_data_serial = f"{EXPECTED_DATA_SERIAL_PREFIX}{source_vmid}"
+        if _disk_size(config["scsi1"]) != "32G":
+            raise RefusalError("scsi1 da source precisa ser exatamente 32G")
+        if _get_disk_serial(config, "scsi1") != expected_data_serial:
+            raise RefusalError("serial do scsi1 da source não confere")
     for key, value in config.items():
         if "cloudinit" in value.lower() or key.lower().startswith("cloudinit"):
             raise RefusalError("source não pode conter drive Cloud-Init")
-        if _is_disk_key(key) and key not in {"scsi0", "efidisk0"}:
+        if _is_disk_key(key) and key not in {"scsi0", "scsi1", "efidisk0"}:
             raise RefusalError(f"source possui disco extra: {key}")
 
 
@@ -485,9 +499,13 @@ def ensure_target_free(vmid: int, pve_config_root: Optional[os.PathLike[str] | s
 
 
 def source_disk_with_serial(config: Mapping[str, str], serial: str) -> str:
-    if "scsi0" not in config:
-        raise RefusalError("scsi0 ausente")
-    return _with_option(config["scsi0"], "serial", serial)
+    return disk_with_serial(config, "scsi0", serial)
+
+
+def disk_with_serial(config: Mapping[str, str], key: str, serial: str) -> str:
+    if key not in config:
+        raise RefusalError(f"{key} ausente")
+    return _with_option(config[key], "serial", serial)
 
 
 def validate_only_serial_changed(source: str, target: str, expected_serial: str) -> None:
@@ -511,6 +529,8 @@ def _target_snapshot(config: Mapping[str, str]) -> Dict[str, Any]:
         "mac": _get_mac(config),
         "serial": _get_serial(config),
         "scsi0": config.get("scsi0"),
+        "data_serial": _get_disk_serial(config, "scsi1"),
+        "scsi1": config.get("scsi1"),
         "efidisk0": config.get("efidisk0"),
         "net0": config.get("net0"),
         "boot": config.get("boot"),
@@ -530,6 +550,7 @@ def validate_target_config(
     product_uuid: Optional[str] = None,
     mac: Optional[str] = None,
     serial: Optional[str] = None,
+    data_serial: Optional[str] = None,
     bridge: Optional[str] = None,
     require_offline_iso: bool = False,
 ) -> None:
@@ -547,13 +568,22 @@ def validate_target_config(
         raise StateError("bridge do target mudou")
     if _disk_size(config.get("scsi0", "")) != "32G" or "efidisk0" not in config:
         raise StateError("target não possui exatamente o boot layout esperado")
+    if data_serial is None:
+        if "scsi1" in config:
+            raise StateError("target possui scsi1 sem serial de dados registrado")
+    else:
+        if _disk_size(config.get("scsi1", "")) != "32G" or _get_disk_serial(config, "scsi1") != data_serial:
+            raise StateError("serial/layout do scsi1 do target mudou")
     network_keys = {key for key in config if re.fullmatch(r"net\d+", key)}
     if any(key != "net0" for key in network_keys):
         raise StateError("target possui NIC/MAC extra")
     if config.get("boot") not in (None, "order=scsi0", "order=ide2"):
         raise StateError("boot do target contém opção não autorizada")
     for key, value in config.items():
-        if _is_disk_key(key) and key not in {"scsi0", "efidisk0", "ide2", "ide3"}:
+        allowed_disks = {"scsi0", "efidisk0", "ide2", "ide3"}
+        if data_serial is not None:
+            allowed_disks.add("scsi1")
+        if _is_disk_key(key) and key not in allowed_disks:
             raise StateError(f"target possui drive não autorizado: {key}")
         if "cloudinit" in value.lower():
             raise StateError("target possui Cloud-Init")
@@ -653,6 +683,7 @@ def _state_target_matches(state: Mapping[str, Any], config: Mapping[str, str]) -
         product_uuid=target.get("uuid") or None,
         mac=target.get("mac") or None,
         serial=target.get("serial") or None,
+        data_serial=target.get("data_serial") or None,
         bridge=bridge,
         # Depois do poweroff offline, ide2 é removido antes de a fase avançar
         # para identity_prepared. Nesse intervalo a própria cópia registrada
@@ -737,6 +768,11 @@ def _base_state(
             "uuid": None,
             "mac": None,
             "serial": f"{EXPECTED_SOURCE_SERIAL_PREFIX}{request['vmid']}",
+            "data_serial": (
+                f"{EXPECTED_DATA_SERIAL_PREFIX}{request['vmid']}"
+                if "scsi1" in source_config
+                else None
+            ),
             "config": {},
         },
         "tools_iso": {},
@@ -801,6 +837,7 @@ def build_aux_iso(
     vmid: int,
     manifest: Mapping[str, Any],
     tools_storage: str,
+    datadisk_serial: Optional[str] = None,
     runner: Optional[CommandRunner] = None,
     token: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -823,6 +860,11 @@ def build_aux_iso(
         "product_uuid": str(manifest["product_uuid"]),
         "bootdisk_serial": str(manifest["bootdisk_serial"]),
     }
+    if datadisk_serial is not None:
+        expected_data_serial = f"{EXPECTED_DATA_SERIAL_PREFIX}{manifest['vmid']}"
+        if datadisk_serial != expected_data_serial:
+            raise ProvisionError("datadisk_serial não corresponde ao VMID do target")
+        identity["datadisk_serial"] = datadisk_serial
     atomic_write_json(root / "identity.json", identity)
     atomic_write_json(root / "network.json", dict(manifest))
     names = ["guestnetwork.py", "offline.sh", "auditidentity.py", "identity.json", "network.json"]
@@ -1215,6 +1257,9 @@ def _validate_resume_cloned_state(
         raise StateError("source não contém identidade/bridge recuperáveis")
     if _get_serial(actual) != source_serial:
         raise StateError("serial do clone já não é o serial da source")
+    source_data_serial = _get_disk_serial(source_config, "scsi1")
+    if source_data_serial is not None and _get_disk_serial(actual, "scsi1") != source_data_serial:
+        raise StateError("serial do scsi1 do clone já não é o serial da source")
     if _get_bridge(actual) != source_bridge:
         raise StateError("bridge herdada da source mudou antes da recuperação")
     if "template" in actual:
@@ -1223,7 +1268,10 @@ def _validate_resume_cloned_state(
     if network_keys != {"net0"}:
         raise StateError("target possui MAC/NIC extra")
     disk_keys = {key for key in actual if _is_disk_key(key)}
-    if disk_keys != {"scsi0", "efidisk0"}:
+    expected_disk_keys = {"scsi0", "efidisk0"}
+    if source_data_serial is not None:
+        expected_disk_keys.add("scsi1")
+    if disk_keys != expected_disk_keys:
         raise StateError("target possui disco extra antes da recuperação")
     if actual.get("boot") != source_config.get("boot"):
         raise StateError("boot do target mudou antes da recuperação")
@@ -1239,6 +1287,7 @@ def _validate_resume_cloned_state(
         product_uuid=target.get("uuid"),
         mac=target.get("mac"),
         serial=source_serial,
+        data_serial=source_data_serial,
         bridge=source_bridge,
     )
     snapshot = _target_snapshot(actual)
@@ -1396,6 +1445,18 @@ def _run_prepare(
             _refresh_target_state(state, config)
             atomic_write_json(state_path, state)
 
+            source_data_serial = _get_disk_serial(source_config, "scsi1")
+            if source_data_serial is not None:
+                data_serial = f"{EXPECTED_DATA_SERIAL_PREFIX}{target}"
+                validate_owned_state(state, config)
+                if _disk_size(config.get("scsi1", "")) != "32G":
+                    raise RefusalError("clone alterou o tamanho do scsi1")
+                runner.qm_set(target, "--scsi1", disk_with_serial(config, "scsi1", data_serial))
+                config = parse_qm_config(runner.qm_config(target))
+                validate_only_serial_changed(source_config["scsi1"], config["scsi1"], data_serial)
+                _refresh_target_state(state, config)
+                atomic_write_json(state_path, state)
+
             validate_owned_state(state, config)
             runner.qm_set(target, "--onboot", "0")
             config = parse_qm_config(runner.qm_config(target))
@@ -1411,7 +1472,16 @@ def _run_prepare(
             validate_owned_state(state, config)
             runner.qm_set(target, "--serial0", "socket")
             config = parse_qm_config(runner.qm_config(target))
-            validate_target_config(config, vmid=target, name=name, product_uuid=new_uuid, mac=new_mac, serial=serial, bridge=bridge)
+            validate_target_config(
+                config,
+                vmid=target,
+                name=name,
+                product_uuid=new_uuid,
+                mac=new_mac,
+                serial=serial,
+                data_serial=state["target"].get("data_serial"),
+                bridge=bridge,
+            )
             _refresh_target_state(state, config)
             state["manifest"] = materialize_manifest(normalized, new_uuid, new_mac)
             state["manifest_sha256"] = manifest_digest(state["manifest"])
@@ -1422,6 +1492,7 @@ def _run_prepare(
                 vmid=target,
                 manifest=state["manifest"],
                 tools_storage=tools_storage,
+                datadisk_serial=_get_disk_serial(config, "scsi1"),
                 runner=runner,
             )
             state["tools_iso"] = tools
@@ -1451,7 +1522,17 @@ def _run_prepare(
                 raise StateError("PVE não confirmou boot exclusivo da ISO")
             if config != prepared_snapshot:
                 raise StateError("configuração mudou além da anexação e boot solicitados")
-            validate_target_config(config, vmid=target, name=name, product_uuid=new_uuid, mac=new_mac, serial=serial, bridge=bridge, require_offline_iso=True)
+            validate_target_config(
+                config,
+                vmid=target,
+                name=name,
+                product_uuid=new_uuid,
+                mac=new_mac,
+                serial=serial,
+                data_serial=state["target"].get("data_serial"),
+                bridge=bridge,
+                require_offline_iso=True,
+            )
             _refresh_target_state(state, config)
             state["phase"] = "tools_attached"
             state["output"] = {"state": str(state_path), "target_vmid": target, "target_name": name}
@@ -1615,7 +1696,16 @@ def run_offline(
             ], timeout=60)
             config = parse_qm_config(runner.qm_config(int(state["vmid"])))
             state["target"]["config"] = dict(config)
-            validate_target_config(config, vmid=int(state["vmid"]), name=state["target"]["name"], product_uuid=state["target"]["uuid"], mac=state["target"]["mac"], serial=state["target"]["serial"], bridge=state["bridge"])
+            validate_target_config(
+                config,
+                vmid=int(state["vmid"]),
+                name=state["target"]["name"],
+                product_uuid=state["target"]["uuid"],
+                mac=state["target"]["mac"],
+                serial=state["target"]["serial"],
+                data_serial=state["target"].get("data_serial"),
+                bridge=state["bridge"],
+            )
             atomic_write_json(state_path, state)
             validate_owned_state(state, config)
             _refresh_target_state(state, config)
@@ -1636,7 +1726,16 @@ def run_offline(
 def _network_failure_disable(state: Dict[str, Any], state_path: Path, runner: CommandRunner) -> None:
     try:
         config = parse_qm_config(runner.qm_config(int(state["vmid"])))
-        validate_target_config(config, vmid=int(state["vmid"]), name=state["target"]["name"], product_uuid=state["target"]["uuid"], mac=state["target"]["mac"], serial=state["target"]["serial"], bridge=state["bridge"])
+        validate_target_config(
+            config,
+            vmid=int(state["vmid"]),
+            name=state["target"]["name"],
+            product_uuid=state["target"]["uuid"],
+            mac=state["target"]["mac"],
+            serial=state["target"]["serial"],
+            data_serial=state["target"].get("data_serial"),
+            bridge=state["bridge"],
+        )
         net = config.get("net0", "")
         if net:
             net = _with_option(net, "link_down", "1")
