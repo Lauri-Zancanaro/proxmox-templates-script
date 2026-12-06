@@ -278,8 +278,20 @@ class AdminProvisionTests(unittest.TestCase):
                     else:
                         attrs[3] &= ~termios.ECHO
                     termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                    # bash -s on a tty can start readline, which restores its
+                    # own ECHO/IXON at the next prompt and races inspection.
+                    # bash -c is noninteractive; read (without -e/-s/-n) gives
+                    # explicit gates while the actual helper commands run.
+                    script = (
+                        MODULE._shell_ready_command(ready_nonce)
+                        + " && IFS= read -r __test_gate && "
+                        + MODULE._shell_cleanup_command()
+                        + "; printf '%s%s%s\\n' 'ADMIN_CLEANUP_' 'DONE_' '"
+                        + cleanup_nonce
+                        + "'; IFS= read -r __test_hold"
+                    )
                     process = subprocess.Popen(
-                        ["/bin/bash", "--noprofile", "--norc", "-s"],
+                        ["/bin/bash", "--noprofile", "--norc", "-c", script],
                         stdin=slave,
                         stdout=slave,
                         stderr=slave,
@@ -290,7 +302,6 @@ class AdminProvisionTests(unittest.TestCase):
                     os.close(slave)
                     slave = -1
 
-                    os.write(master, (MODULE._shell_ready_command(ready_nonce) + "\n").encode())
                     self._read_pty_until(master, "ADMIN_SHELL_READY_" + ready_nonce)
 
                     mutated = termios.tcgetattr(inspect_fd)
@@ -300,13 +311,7 @@ class AdminProvisionTests(unittest.TestCase):
                     termios.tcsetattr(inspect_fd, termios.TCSANOW, mutated)
                     mutated = termios.tcgetattr(inspect_fd)
 
-                    cleanup = (
-                        MODULE._shell_cleanup_command()
-                        + "; printf '%s%s%s\\n' 'ADMIN_CLEANUP_' 'DONE_' '"
-                        + cleanup_nonce
-                        + "'\n"
-                    )
-                    os.write(master, cleanup.encode())
+                    os.write(master, b"continue\n")
                     self._read_pty_until(master, "ADMIN_CLEANUP_DONE_" + cleanup_nonce)
                     restored = termios.tcgetattr(inspect_fd)
 
