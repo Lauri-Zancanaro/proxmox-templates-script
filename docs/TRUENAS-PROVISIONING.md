@@ -142,3 +142,76 @@ A intervenção de console continua planejada e assistida, não fully unattended
 O teste integral anterior, `9018` sobre o commit `0b24cca`, continua uma **falha segura preservada**: a anexação conjunta sobrescreveu o boot no PVE8.4.17/qemu-server8.4.5, o guard recusou a preparação e o alvo ficou parado, isolado e sem boot/receita offline. A frase histórica de que a correção de comandos separados “requer novo teste integral em outro clone pristine” foi satisfeita pela repetição `9019`; isso não transforma `9018` em recuperação limpa ou homologação. Não houve recuperação de phase/config/identidade/receita em `9019`.
 
 O resultado comprovado não homologa criação de administrador, WebUI autenticada, pools/dados/shares, resolução DNS end-to-end, upgrades, PVE9 ou NAS de produção; também não introduz Cloud-Init, APT, alteração de rede do host, Ceph ou HA. As limitações e a necessidade de reteste para outros releases/upgrades permanecem.
+
+## 5. Administrador individual pelo middleware nativo
+
+A etapa administrativa é uma CLI separada, `scripts/truenas-provision-admin.py`. Ela usa o `state.json` já em `network_applied`, confere a configuração exata do clone e não executa `qm set`, bootstrap de rede ou preparação offline. O template continua sem administrador predefinido. Esta implementação está fixada no TrueNAS CE25.10.8 e no primeiro administrador **`truenas_admin`**, com senha própria por instância. Não permite nome arbitrário, reset de senha ou substituição de administrador inesperado.
+
+Execute no nó PVE como root, com o shell root do clone **já observado na serial**. O fluxo de rede redireciona o shell para essa serial; `--serial-shell` não abre um shell nem deve ser usado para adivinhar menus. Após um reboot, escolha **Open Linux Shell** no menu realmente observado: no25.10.8 sem administrador era a opção7; depois do cadastro o menu mudou e passou à **opção8**. Redirecione a shell root à serial antes de chamar a CLI administrativa. Ela exige `--console-ready --serial-shell` e não injeta senhas pelo teclado VGA.
+
+Na homologação administrativa de06/12, a shell mantida com terminal controlador `tty1`, embora stdin/stdout apontassem para `ttyS0`, deixou de responder após cleanup. A preparação assistida corrigida abaixo foi executada somente no prompt root observado do clone; ela atribui `ttyS0` como terminal controlador. Não enviá-la às cegas ao menu, à WebUI ou a um console já redirecionado:
+
+```bash
+stty -F /dev/ttyS0 sane 115200 -echo -ixon -ixoff
+exec setsid --wait --ctty bash -i </dev/ttyS0 >/dev/ttyS0 2>&1
+```
+
+O cleanup administrativo preserva/restaura apenas o bit ECHO capturado e espera um ACK fragmentado antes de fechar a conexão. Não reaplica o estado completo de `stty -g`, baud ou flags de entrada. A recuperação de uma shell sem handshake continua uma operação assistida, não uma nova aplicação administrativa nem justificativa para reboot/reset.
+
+O plano não lê senha nem alcança o guest:
+
+```bash
+python3 scripts/truenas-provision-admin.py \
+  --state /root/truenas-provision/9020/state.json --operation apply
+```
+
+Na primeira aplicação, use uma senha exclusiva de um gerenciador de senhas. A entrada é um JSON de uma linha, exatamente `{"password":"..."}`, terminado por LF. Nunca passe a senha em argv, variável de comando, manifesto/ISO, Git ou relatório. Este exemplo coleta pelo terminal sem eco e envia o JSON diretamente ao stdin do provisionador; não imprime a senha no terminal:
+
+```bash
+set -o pipefail
+python3 -c 'import getpass,json,sys; p=getpass.getpass("Senha exclusiva do clone: "); sys.stdout.write(json.dumps({"password":p})+"\n")' | \
+python3 scripts/truenas-provision-admin.py \
+  --state /root/truenas-provision/9020/state.json --operation apply \
+  --apply --console-ready --serial-shell --password-stdin \
+  --report /root/truenas-provision/9020/admin-primeira-aplicacao.json
+```
+
+O host entrega apenas código e manifesto não secreto em `/run/truenas-admin-<VMID>`. O guest valida identidade, rede, versão, conta/root/SSH e o contrato instalado de `user.setup_local_administrator`. Só depois sinaliza o recebimento seguro da senha, com o eco desabilitado. As chamadas sensíveis usam `truenas_api_client.Client.call` em memória, não `midclt` com senha na linha de comando. O método nativo recebe `truenas_admin`, senha e `options={}`; não editar banco SQLite, usar `useradd` ou scripts Ubuntu no appliance.
+
+O cadastro é seguido de leitura de conta/FULL_ADMIN, preservação de rede/identidade/root e SSH, login `auth.login_ex`, identificação por `auth.me` e logout num cliente WSS loopback novo. O marcador JSONRPC nativo `privilege.roles={"$set":[...]}` e o set Python já decodificado pelo cliente são validados estritamente; acesso à WebUI sozinho não equivale a FULL_ADMIN. O transporte WSS loopback usa `verify_ssl=False` para o certificado local inicial, sem comprovar cadeia TLS confiável. A senha de root e o serviço SSH permanecem desabilitados; os privilégios administrativos nativos da conta são preservados.
+
+### Recibo, repetição e falha após cadastro
+
+O recibo **`admin-state.json`** é separado do estado original e tem permissão0600. Não é um arquivo de credenciais. O host não grava saída serial bruta dessa etapa e exporta somente campos permitidos nos relatórios. Falhas de autenticação têm códigos estáticos de etapa, sem senha, token, exceção bruta ou resposta completa de login. `--report` não pode sobrescrever `state.json` nem o recibo.
+
+Com recibo `configured`, a repetição consulta realmente o guest, exige a mesma conta/identidade e retorna `no_op`, `changed=false`, `admin_changed=false`. Não lê senha, não autentica de novo nem executa setup; por isso `authenticated=false` nesse relatório é deliberado e não contradiz a autenticação comprovada por uma chamada `verify` separada:
+
+```bash
+python3 scripts/truenas-provision-admin.py \
+  --state /root/truenas-provision/9020/state.json --operation apply \
+  --apply --console-ready --serial-shell \
+  --report /root/truenas-provision/9020/admin-no-op.json
+```
+
+Uma falha de transporte após o comando pode ocorrer depois de criar a conta. Recibos `attempted`/`ambiguous` bloqueiam novo `apply`: preservar recibo/relatórios, não repetir cadastro, resetar senha ou editar estado para forçar continuação. Se o recibo contém o ID aprovado da conta criada, **`verify`** pode recuperar a validação com a senha original. Ela não modifica a conta nem a rede e só promove o recibo a `configured` quando todos os checks passam. Um recibo sem ID confiável exige diagnóstico explícito; não inventar um ID nem inferir senha errada apenas por erro genérico.
+
+Para verificar, substitua `--operation apply --apply` do exemplo de entrada segura por `--operation verify` e escolha outro relatório. Depois de reboot gracioso somente do clone e shell serial novamente observado, repita essa verificação. Conserve os relatórios anteriores com nomes distintos. Os resultados `no_op` e toda verificação exigem flags de mudança falsas; a identidade esperada não pode ser substituída por um ID retornado numa resposta inválida.
+
+### Testes administrativos locais
+
+```bash
+python3 tests/test-truenas-admin.py
+python3 tests/test-truenas-provision-admin.py
+```
+
+Esses testes exercitam contrato, senha/eco, protocolo fragmentado, recibos, recusas e privilégio. São testes locais, não prova de login WebUI nem persistência em uma instância real. O fluxo permanece assistido por console e deve ser retestado em novo clone para mudanças de versão. Pool de dados, compartilhamentos, ACLs, backup/restore, TLS confiável e2FA continuam etapas próprias, não são configurados pelo cadastro administrativo.
+
+### Resultado administrativo real — clone9019, 06/12/2026
+
+O cadastro nativo foi chamado uma única vez e criou `truenas_admin`, user_id70/uid950, com senha exclusiva. A primeira execução terminou em pós-falha na leitura de privilégios autenticados, não por senha inválida. `auth.login_ex` retornava SUCCESS e `auth.me` identificava a conta; o cliente instalado decodifica o marcador JSONRPC `$set` em `set` Python. O parser foi corrigido para listas, sets/frozensets e o marcador estritamente validado, sempre exigindo FULL_ADMIN. O cadastro não foi repetido e a senha não foi redefinida.
+
+Após um único reboot gracioso via API nativa `system.reboot`, a verificação recuperou o recibo para `configured`, com sete checks aprovados; o Dashboard foi aberto com a senha original. O primeiro no-op pós-reboot falhou antes do comando guest por handshake da serial. O diagnóstico confirmou a shell root ainda viva; a recuperação liberou somente a shell fixada por PID/identidade/TTY/descritores e sem filhos, usando SIGHUP, não um serviço ou reboot. Depois da preparação assistida acima e do cleanup seletivo de ECHO com ACK, `apply` sem entrada de senha retornou `no_op`, `changed=false`, `admin_changed=false`, mesma conta70. Uma nova chamada `verify` com a senha original e o snapshot seguinte passaram, demonstrando reutilização da serial após cleanup.
+
+Nove grupos de comparação pós-reboot passaram: contas, hashes públicos de identidade, interface, configuração global de rede, GUID do boot-pool, SSH, mudança esperada do boot ID, estado original e configuração da origem. A origem9014 permaneceu template/stopped/pristine; o clone9019 permaneceu running/IP172.16.46.162, root com senha desabilitada e SSH parado/desabilitado. O console foi devolvido ao menu. Na política nativa observada, truenas_admin tem `sudo_commands=["ALL"]` e `sudo_commands_nopasswd=[]`; a shell WebUI inicia como administrador, não root.
+
+Os 32 testes guestadmin e15 hostadmin, com teste funcional PTY de ECHO on/off e preservação de outras flags, passaram junto às regressões existentes. Os hashes dos quatro scripts efetivamente enviados ao PVE foram comparados com os locais. Este resultado homologa a etapa administrativa assistida no25.10.8, não um fluxo one-click/unattended desde um novo clone, upgrades ou NAS de produção. As falhas iniciais e recuperações permanecem registradas, separadas da homologação de rede de05/12.

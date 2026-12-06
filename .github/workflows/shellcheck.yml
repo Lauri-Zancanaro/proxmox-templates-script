@@ -55,4 +55,6 @@ jobs:
           python3 tests/test-truenas-compare.py
           python3 tests/test-truenas-bootstrap.py
           python3 tests/test-truenas-provision.py
-          python3 -m py_compile scripts/truenas-audit-identity.py scripts/truenas-compare-audits.py scripts/truenas-bootstrap-network.py scripts/truenas-provision-clone.py
+          python3 tests/test-truenas-admin.py
+          python3 tests/test-truenas-provision-admin.py
+          python3 -m py_compile scripts/truenas-audit-identity.py scripts/truenas-compare-audits.py scripts/truenas-bootstrap-network.py scripts/truenas-provision-clone.py scripts/truenas-bootstrap-admin.py scripts/truenas-provision-admin.py
