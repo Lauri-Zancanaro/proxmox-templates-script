@@ -6,6 +6,11 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo. O 
 
 ### Adicionado
 
+- Entrada opcional TrueNAS pela mídia NoCloud gerada pelo Proxmox: `create-cloudinit` cria o clone parado para preenchimento da GUI e `prepare-cloudinit` lê o drive real, sem exigir `request.json` do operador. O caminho JSON anterior permanece disponível.
+- Leitor estrito de ISO/YAML com correspondência de MAC, IPv4 estático, hostname/domínio/DNS, usuário `truenas_admin`, recusa de comandos não suportados e preservação das fases de identidade/middleware nativos. Não instala Cloud-Init/APT no guest.
+- CLI `truenas-provision-cloudinit-admin.py` com entrada oculta e opção de senha inicial comum configurada uma vez em arquivo host0600. Confere a senha original contra o hash NoCloud quando presente, sem copiar senha/hash ao manifesto/ISO auxiliar ou usá-lo como senha literal. Não redefine administrador existente nem altera a senha histórica de9019.
+- Testes locais de mídia ISO, parser adversarial, fluxo host e credenciais, integrados ao CI. A integração Cloud-Init ainda requer homologação em novo clone real; os testes históricos de rede/admin não a validam automaticamente.
+
 - Suporte ao template Ubuntu 20.04 LTS (Focal Fossa), com VMID configurável `9013`, comando `ubuntu-2004` e inclusão nos fluxos Linux/all.
 - Exemplos sem segredos de `cloudbase-init.conf` e `cloudbase-init-unattend.conf` para o ConfigDrive do Proxmox, validados no Windows Server 2019 da VM 9012 antes do Sysprep.
 - Fluxo explícito do TrueNAS Community Edition 25.10: `truenas-2510` prepara a VM de instalação e `finalize-truenas` finaliza somente após as confirmações operacionais; o módulo permanece fora de `all`, `linux` e dos loops de criação.

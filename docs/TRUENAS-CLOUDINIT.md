@@ -1,0 +1,163 @@
+# TrueNAS: preencher pelo Cloud-Init do Proxmox
+
+Use a aba **Cloud-Init** para informar os dados do cliente, sem criar `request.json`. O provisionador lê a mídia NoCloud gerada pelo Proxmox e traduz os parâmetros para o middleware nativo do TrueNAS. Não instala o pacote Cloud-Init dentro do appliance nem executa comandos arbitrários do `user-data`. [1]
+
+Esta integração é nova: testes locais e de CI não substituem uma execução real em novo clone. O template9014 e as VMs existentes não são alterados pela publicação do código. O fluxo continua assistido pelo console.
+
+## Antes de começar
+
+Execute como **root no nó PVE que hospeda o template**. Para o ambiente deste projeto, é `pve-eqx-sp4-02`, cluster DEFENSYS-DC. Use o repositório atualizado e confirme quórum, saúde/capacidade de storage, VMID/IP livres e rede de gerência privada. A bridge pública não deve receber o primeiro acesso com senha provisória.
+
+São necessárias as ferramentas host `python3`, `qm`, `pvesm`, `xorriso`, `qemu-img` e o módulo Python `yaml` fornecido por `python3-yaml`. Verifique as dependências no host; não instale pacotes dentro do TrueNAS. A leitura da mídia aceita arquivo local ou volume RBD resolvido pelo PVE, com imagem raw limitada a 16 MiB.
+
+O contrato inicial de criação exige o volume canônico `storage:vm-<VMID>-cloudinit` de 4 MiB, como no RBD usado neste projeto. Volumes de diretório com caminho `VMID/...` e imagens qcow2 não estão incluídos neste fluxo.
+
+Os exemplos usam **VMID 9020**, nome `truenas-cliente01` e bridge `vmbr0`. Eles não foram reservados: ajuste antes de executar. Os endereços `192.0.2.*` são apenas documentação, nunca configuração de produção.
+
+## 1. Criar o clone parado com o drive Cloud-Init
+
+Na pasta do repositório, no Shell do nó:
+
+```bash
+VMID=9020
+WORK="/root/truenas-provision/$VMID"
+
+python3 scripts/truenas-provision-clone.py create-cloudinit \
+  --source-vmid 9014 --vmid "$VMID" --name truenas-cliente01 \
+  --bridge vmbr0 --storage cephfs-lvm \
+  --iso-volume cephfs:iso/TrueNAS-SCALE-25.10.8.iso \
+  --tools-storage cephfs --work-dir "$WORK" --apply
+```
+
+Não faça antes um clone pela GUI: este comando cria o full clone e registra sua origem. Ele mantém o link desconectado e `onboot=0`, cria identidades exclusivas e reserva as mídias de instalação/preparação. A fonte continua pristine, desligada e sem administrador predefinido. **Não inicie o clone nesta etapa.**
+
+O `state.json` é gerado automaticamente como registro interno. Você não precisa montá-lo nem editá-lo.
+
+## 2. Preencher os campos na interface Proxmox
+
+Abra a **nova VM → Cloud-Init** e preencha:
+
+- **User:** `truenas_admin`.
+- **DNS domain:** domínio do cliente, por exemplo `infra.example`.
+- **DNS servers:** DNS reais da rede.
+- **IP Config net0:** endereço IPv4 estático com prefixo e gateway reais.
+- **Password:** opcional. Se preencher, o cadastro administrativo pedirá a senha original por entrada oculta e a conferirá contra o hash da mídia.
+
+O hostname vem do nome real da VM. O provisionador exige o prefixo `truenas-` e o acrescenta se você não informar; por isso, use o nome completo desejado em `--name`, em minúsculas e com no máximo 63 caracteres no total. Não use DHCP, mais de uma interface/domínio, IPv6 ou snippets `cicustom` neste primeiro contrato. Deixe **SSH public key** vazio: chaves SSH e comandos arbitrários no `user-data` são recusados, não executados. O formato inicial é NoCloud, não ConfigDrive2 de Windows.
+
+Salve e clique em **Regenerate Image**. O Proxmox gera o drive virtual com os arquivos NoCloud; o provisionador também o regenera de modo controlado antes da leitura. [1] [2]
+
+### Usar uma senha inicial comum
+
+Para não digitar novamente uma senha a cada cadastro, configure-a **uma única vez no nó**, em arquivo privado. O comando pergunta a senha duas vezes sem exibi-la e cria um arquivo novo com permissão 0600, sem sobrescrever um existente:
+
+```bash
+python3 scripts/truenas-provision-cloudinit-admin.py set-initial-password \
+  --file /root/.config/truenas/initial-password
+```
+
+Deixe **Password** vazio no Cloud-Init se a única origem da senha for esse arquivo. Se preencher a GUI, o valor deve corresponder ao arquivo; caso contrário, a aplicação é recusada. A senha compartilhada não vai para o template, código, ISO auxiliar ou relatórios. Ela é aplicada somente ao criar o primeiro administrador de cada clone.
+
+Uma senha comum permite acesso a todos os clones que ainda a utilizem. Mantenha a configuração inicial na rede privada e **troque a senha pelo TrueNAS antes de entregar ao cliente**. Esta implementação não promete uma troca obrigatória automática no primeiro login. O administrador e a senha original de9019 não são alterados.
+
+## 3. Ler o drive e preparar as mídias
+
+Com a VM ainda parada, volte ao Shell do nó:
+
+```bash
+python3 scripts/truenas-provision-clone.py prepare-cloudinit \
+  --state "$WORK/state.json" --apply
+```
+
+A mídia real é lida sem montagem gravável. O parser só aceita o contrato de configuração suportado e confere a interface pelo MAC. Não interpreta os arquivos como scripts. A senha ou o hash da mídia não são copiados ao manifesto, à ISO auxiliar ou aos logs; somente a classificação e fingerprints de integridade entram nos registros.
+
+A validação de conectividade adota **primeiro DNS informado, porta TCP 53**. Isso não é um campo Cloud-Init nem um teste completo de resolução DNS. Se esse serviço não aceitar TCP 53, informe um endpoint adequado:
+
+```bash
+python3 scripts/truenas-provision-clone.py prepare-cloudinit \
+  --state "$WORK/state.json" --validation-host 192.0.2.53 \
+  --validation-port 53 --apply
+```
+
+Use só uma das chamadas acima. Continue apenas após sucesso em `tools_attached`. A configuração e a mídia ficam congeladas por integridade: não altere os campos Cloud-Init, os discos ou o hardware durante as fases seguintes.
+
+## 4. Preparar a identidade antes do primeiro boot instalado
+
+No Shell do nó:
+
+```bash
+qm start "$VMID"
+```
+
+Abra o Console da nova VM, aguarde a ISO oficial, selecione **2) Shell** ou **2 Shell** e confirme o prompt root. **Não selecione Install/Upgrade.**
+
+Volte ao Shell do nó, na mesma sessão/pasta:
+
+```bash
+python3 scripts/truenas-provision-clone.py offline \
+  --state "$WORK/state.json" --apply --console-ready
+```
+
+Espere `offline_success`, `phase: identity_prepared` e a VM parada. O script remove a ISO oficial e ajusta o boot para `scsi0`. Não repita a personalização em uma VM que já iniciou o sistema instalado. Se falhar, preserve o estado e os logs; não edite `phase` para tentar prosseguir.
+
+## 5. Aplicar a rede e criar o administrador
+
+Inicie novamente somente o clone:
+
+```bash
+qm start "$VMID"
+```
+
+No menu do TrueNAS, selecione **Open Linux Shell** e confirme o prompt root. No Shell do nó:
+
+```bash
+python3 scripts/truenas-provision-clone.py apply-network \
+  --state "$WORK/state.json" --apply --console-ready \
+  --enable-link --restricted-network
+```
+
+`--restricted-network` declara que você preparou a rede privada/restrita; não cria regras de firewall sozinho. Aguarde `network_applied`. Se a shell já estiver observada na serial, acrescente `--serial-shell`.
+
+Para o administrador, a shell root precisa estar observada na serial. Se necessário, somente no prompt root real do **console do clone**, execute a preparação já utilizada pelo projeto:
+
+```bash
+stty -F /dev/ttyS0 sane 115200 -echo -ixon -ixoff
+exec setsid --wait --ctty bash -i </dev/ttyS0 >/dev/ttyS0 2>&1
+```
+
+Volte ao Shell do nó. Para a senha inicial comum configurada no arquivo:
+
+```bash
+python3 scripts/truenas-provision-cloudinit-admin.py apply \
+  --state "$WORK/state.json" --apply --console-ready --serial-shell \
+  --initial-password-file /root/.config/truenas/initial-password
+```
+
+Sem `--initial-password-file`, o comando pergunta a senha em entrada oculta somente quando o guest realmente a solicitar. Se o drive tiver hash, ele confere a senha original; não usa o hash como senha literal. Sem senha no drive, a entrada interativa é confirmada duas vezes. O Proxmox pré-calcula hashes por padrão para Linux; não é possível recuperar a senha original do hash. [3]
+
+O cadastro usa `user.setup_local_administrator` nativo, com login `truenas_admin`, sem reset de conta existente, sem senha de root ou SSH habilitados. [4] Um no-op não lê o arquivo nem pede senha. Em falha, preserve o recibo e não repita o cadastro às cegas.
+
+## 6. Conferir antes da entrega
+
+Acesse a WebUI pelo IP configurado e entre como `truenas_admin`. Antes de trocar a senha provisória, faça reboot gracioso **somente do clone**, observe novamente a shell root serial e use os verificadores:
+
+```bash
+python3 scripts/truenas-provision-clone.py verify-network \
+  --state "$WORK/state.json" --console-ready --serial-shell
+
+python3 scripts/truenas-provision-cloudinit-admin.py verify \
+  --state "$WORK/state.json" --console-ready --serial-shell
+```
+
+O segundo comando pode pedir a senha para autenticar, mas não a redefine. Se estiver usando a senha comum, pode acrescentar `--initial-password-file /root/.config/truenas/initial-password` também ao `verify`. Conclua as verificações, troque a senha provisória pela WebUI e passe ao gerenciamento nativo; a senha alterada não precisa continuar correspondendo ao seed antigo.
+
+Somente depois de concluir o provisionamento, amplie **`scsi1`** para a capacidade contratada. Não altere `scsi0`. Na janela Resize Disk do PVE, o tamanho informado é o acréscimo. Depois de confirmar o tamanho no TrueNAS, configure o pool ZFS no disco identificado por serial `MANUS-TN-DATA-<VMID>`.
+
+Não execute resize ou crie pool durante estas fases. Depois de mudanças externas/resize, não reutilize verificadores baseados no snapshot antigo nem edite o estado para contornar guards. O suporte de dois discos, esta integração Cloud-Init, o resize e o pool ainda requerem homologação real no ambiente antes de produção.
+
+## Referências
+
+[1]: https://pve.proxmox.com/wiki/Cloud-Init_Support "Proxmox — Cloud-Init Support"
+[2]: https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html "Cloud-init — NoCloud data source"
+[3]: https://pve.proxmox.com/wiki/Cloud-Init_FAQ "Proxmox — Cloud-Init FAQ"
+[4]: https://api.truenas.com/v25.10.0/api_methods_user.setup_local_administrator.html "TrueNAS25.10 — user.setup_local_administrator"

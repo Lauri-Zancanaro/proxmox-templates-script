@@ -232,6 +232,9 @@ class FakeRunner:
         elif value is None:
             self.configs[vmid].pop(key, None)
         else:
+            if key == "ide0" and value.endswith(":cloudinit"):
+                storage = value.rsplit(":", 1)[0]
+                value = f"{storage}:vm-{vmid}-cloudinit,media=cdrom,size=4M"
             self.configs[vmid][key] = value
             if key in {"ide2", "ide3"}:
                 boot = self.configs[vmid].get("boot", "order=scsi0")
@@ -239,7 +242,57 @@ class FakeRunner:
                     self.configs[vmid]["boot"] = boot + ";" + key
 
 
+class CloudInitFakeRunner(FakeRunner):
+    """Runner PVE mínimo: qemu-img e seed são totalmente injetáveis."""
+
+    def __init__(self, *, source=None):
+        super().__init__(source=source)
+        self.cloudinit_source = "/dev/fake-cloudinit-drive"
+        self.aux_path = None
+        self.qemu_info = {"format": "raw", "virtual-size": 4 * 1024 * 1024}
+        self.seed_bytes = b"CIDATA-RAW-MOCK"
+
+    def pvesm_path(self, volume):
+        self.calls.append(("pvesm_path", volume))
+        if volume == "cephfs:iso/TrueNAS-SCALE-25.10.8.iso":
+            return str(self.iso)
+        if volume in {"cephfs-lvm:cloudinit", "cephfs-lvm:vm-9017-cloudinit"}:
+            return self.cloudinit_source
+        if self.aux_path is None:
+            self.aux_path = self.iso.parent / "tools-cloudinit.iso"
+        return str(self.aux_path)
+
+    def run(self, args, **kwargs):
+        if args[:3] == ["qemu-img", "info", "--output=json"]:
+            self.calls.append(("run", list(args)))
+            return json.dumps(self.qemu_info)
+        if args[:2] == ["qemu-img", "convert"] and "-O" in args:
+            self.calls.append(("run", list(args)))
+            Path(args[-1]).write_bytes(self.seed_bytes)
+            return ""
+        return super().run(args, **kwargs)
+
+
+def cloudinit_request(hostname="ci-9017"):
+    return {
+        "source_vmid": 9014,
+        "vmid": 9017,
+        "hostname": hostname,
+        "domain": "local",
+        "ipv4": "192.0.2.51/24",
+        "gateway": "192.0.2.1",
+        "dns": ["192.0.2.53"],
+        "validation": {"tcp_host": "192.0.2.53", "tcp_port": 53},
+    }
+
+
 class ContractTests(unittest.TestCase):
+    def test_cloudinit_target_name_is_idempotent_lowercase_and_bounded_after_prefix(self):
+        self.assertEqual(MODULE.target_name("cliente01"), "truenas-cliente01")
+        self.assertEqual(MODULE.target_name("TrUeNaS-Cliente01"), "truenas-cliente01")
+        with self.assertRaises(MODULE.ProvisionError):
+            MODULE._validate_cloudinit_name("a" * 56)
+
     def test_request_has_only_host_fields_and_materializes_full_manifest(self):
         normalized = MODULE.normalize_request(REQUEST)
         self.assertEqual(set(normalized), MODULE.MANIFEST_KEYS)
@@ -1228,6 +1281,254 @@ class DryRunAndStateTests(unittest.TestCase):
                     token="fadeb001",
                 )
             self.assertTrue(any(call[0] == "run" and call[1][0] == "genisoimage" for call in fake.calls))
+
+
+class CloudInitFlowTests(unittest.TestCase):
+    def _create(self, root, *, source=None, name="ci-9017"):
+        work = root / "work"
+        iso = root / "official.iso"
+        iso.write_bytes(b"official placeholder")
+        fake = CloudInitFakeRunner(source=source)
+        fake.cloudinit_source = str(root / "cloudinit.raw")
+        Path(fake.cloudinit_source).write_bytes(b"raw cloud-init fixture")
+        fake.iso = iso
+        with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+            MODULE, "_check_dependencies"
+        ), mock.patch.object(
+            MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+        ):
+            result = MODULE._run_create_cloudinit(
+                source_vmid=9014,
+                vmid=9017,
+                name=name,
+                bridge="vmbr0",
+                storage="cephfs-lvm",
+                iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                tools_storage="cephfs",
+                work_dir=str(work),
+                runner=fake,
+                pve_config_root=str(root / "pve"),
+                apply=True,
+            )
+        return work, fake, result
+
+    def test_create_cloudinit_dry_run_has_no_runner_calls_and_no_json_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = CloudInitFakeRunner()
+            result = MODULE._run_create_cloudinit(
+                source_vmid=9014,
+                vmid=9017,
+                name="ci-9017",
+                bridge="vmbr0",
+                storage="cephfs-lvm",
+                iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                tools_storage="cephfs",
+                work_dir=str(Path(directory) / "work"),
+                runner=fake,
+                apply=False,
+            )
+            self.assertEqual(result["origin_request"], "cloudinit")
+            self.assertEqual(fake.calls, [])
+
+    def test_create_cloudinit_owns_ide0_keeps_ide2_boot_and_rekeys_two_disks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, fake, result = self._create(root, source=source_config_with_data())
+            state = MODULE.read_state(work / "state.json")
+            target = fake.configs[9017]
+            self.assertEqual(result["phase"], "cloudinit_pending")
+            self.assertEqual(state["origin_request"], "cloudinit")
+            self.assertEqual(state["cloudinit"]["username"], "truenas_admin")
+            self.assertEqual(state["cloudinit"]["volume"], "cephfs-lvm:vm-9017-cloudinit")
+            self.assertEqual(
+                target["ide0"], "cephfs-lvm:vm-9017-cloudinit,media=cdrom,size=4M"
+            )
+            self.assertNotIn("ide3", target)
+            self.assertEqual(target["boot"], "order=ide2")
+            self.assertEqual(MODULE._get_disk_serial(target, "scsi0"), "MANUS-TN-9017")
+            self.assertEqual(MODULE._get_disk_serial(target, "scsi1"), "MANUS-TN-DATA-9017")
+            self.assertIn("link_down=1", target["net0"])
+            self.assertEqual(target["onboot"], "0")
+            self.assertFalse(any(call[0] == "run" and call[1][:2] == ["qm", "start"] for call in fake.calls))
+            self.assertFalse(any(call[0] == "ide0" for call in fake.calls))
+            self.assertNotIn("ide0", fake.configs[9014])
+
+    def test_prepare_cloudinit_freezes_payload_without_secret_and_read_is_read_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, fake, _ = self._create(root)
+            fake.configs[9017]["cipassword"] = "$6$SECRET-HASH"
+            fake.configs[9017]["ipconfig0"] = "ip=192.0.2.51/24,gw=192.0.2.1"
+            request_value = cloudinit_request()
+            seed = {
+                "request": request_value,
+                "username": "truenas_admin",
+                "password_kind": "hash",
+                "password": "$6$SECRET-HASH",
+                "media_sha256": "a" * 64,
+            }
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ), mock.patch.object(MODULE, "read_seed_iso", return_value=seed), mock.patch.object(
+                MODULE.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+            ):
+                result = MODULE._run_prepare_cloudinit(
+                    str(work / "state.json"),
+                    validation_host="192.0.2.53",
+                    validation_port=53,
+                    apply=True,
+                    runner=fake,
+                )
+            state_path = work / "state.json"
+            state = MODULE.read_state(state_path)
+            serialized = state_path.read_text(encoding="utf-8")
+            self.assertEqual(result["phase"], "tools_attached")
+            self.assertTrue(state["cloudinit"]["frozen"])
+            self.assertEqual(state["cloudinit"]["password_kind"], "hash")
+            self.assertNotIn("SECRET-HASH", serialized)
+            self.assertNotIn("password", state["cloudinit"])
+            self.assertEqual(fake.configs[9017]["boot"], "order=ide2")
+            self.assertIn("ide0", fake.configs[9017])
+            self.assertIn("ide3", fake.configs[9017])
+            self.assertEqual(
+                sum(call[0] == "run" and call[1][:2] == ["qm", "clone"] for call in fake.calls),
+                1,
+            )
+
+            before = len(fake.calls)
+            with mock.patch.object(MODULE, "read_seed_iso", return_value=seed):
+                returned = MODULE.read_cloudinit_seed(state_path, runner=fake)
+            self.assertEqual(returned["password"], "$6$SECRET-HASH")
+            self.assertFalse(
+                any(
+                    call[0] == "run" and call[1][:3] == ["qm", "cloudinit", "update"]
+                    for call in fake.calls[before:]
+                )
+            )
+
+    def test_prepare_cloudinit_rejects_non_ci_edits_and_arbitrary_ide3_and_failed_state(self):
+        for mutation in ("memory", "ide3"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                work, fake, _ = self._create(root)
+                if mutation == "memory":
+                    fake.configs[9017]["memory"] = "8192"
+                else:
+                    fake.configs[9017]["ide3"] = "cephfs:iso/arbitrary.iso,media=cdrom"
+                with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                    MODULE, "_check_dependencies"
+                ), mock.patch.object(
+                    MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+                ):
+                    with self.assertRaises(MODULE.StateError if mutation == "memory" else MODULE.RefusalError):
+                        MODULE._run_prepare_cloudinit(
+                            str(work / "state.json"),
+                            apply=True,
+                            runner=fake,
+                        )
+                failed = MODULE.read_state(work / "state.json")
+                self.assertEqual(failed["phase"], "failed")
+                self.assertFalse(
+                    any(call[0] == "run" and call[1][:3] == ["qm", "cloudinit", "update"] for call in fake.calls)
+                )
+                with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                    MODULE, "_check_dependencies"
+                ):
+                    with self.assertRaises(MODULE.StateError):
+                        MODULE._run_prepare_cloudinit(
+                            str(work / "state.json"),
+                            apply=True,
+                            runner=fake,
+                        )
+
+    def test_cloudinit_media_guards_reject_regular_file_and_ci_payload_change_after_freeze(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            regular = root / "regular.img"
+            regular.write_bytes(b"not a device")
+            self.assertEqual(MODULE._validate_ci_media_source(str(regular)), regular)
+            oversized = root / "oversized.img"
+            with oversized.open("wb") as stream:
+                stream.truncate(MODULE.CI_MAX_MEDIA_BYTES + 1)
+            with self.assertRaises(MODULE.RefusalError):
+                MODULE._validate_ci_media_source(str(oversized))
+            unsafe_link = root / "regular-link"
+            unsafe_link.symlink_to(regular)
+            with self.assertRaises(MODULE.RefusalError):
+                MODULE._validate_ci_media_source(str(unsafe_link))
+            with self.assertRaises(MODULE.RefusalError):
+                MODULE._validate_ci_media_source("/dev/null")
+
+            work, fake, _ = self._create(root)
+            request_value = cloudinit_request()
+            seed = {
+                "request": request_value,
+                "username": "truenas_admin",
+                "password_kind": "unset",
+                "password": None,
+                "media_sha256": "b" * 64,
+            }
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ), mock.patch.object(MODULE, "read_seed_iso", return_value=seed), mock.patch.object(
+                MODULE.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+            ):
+                MODULE._run_prepare_cloudinit(str(work / "state.json"), apply=True, runner=fake)
+            fake.configs[9017]["ipconfig0"] = "ip=198.51.100.10/24"
+            with self.assertRaises(MODULE.StateError):
+                MODULE.read_cloudinit_seed(work / "state.json", runner=fake)
+
+    def test_cloudinit_media_source_accepts_owned_rbd_and_rejects_unsafe_backends(self):
+        valid = "rbd:pool/vm-9017-cloudinit:id=admin:keyring=/etc/pve/priv/ceph/client.keyring:conf=/etc/pve/ceph.conf"
+        self.assertEqual(
+            MODULE._validate_ci_media_source(
+                valid,
+                expected_vmid=9017,
+                expected_volume="cephfs-lvm:vm-9017-cloudinit",
+            ),
+            valid,
+        )
+        escaped = "rbd:pool/vm-9017-cloudinit:keyring=/etc/pve/priv/ceph/client\\:keyring"
+        self.assertEqual(MODULE._validate_ci_media_source(escaped, expected_vmid=9017), escaped)
+        for source in (
+            "rbd:pool/vm-9018-cloudinit",
+            "rbd:pool/vm-9017-cloudinit:keyring=/tmp/keyring",
+            "rbd:pool/vm-9017-cloudinit:conf=/etc/passwd",
+            "rbd:pool/vm-9017-cloudinit:secret=value",
+            "http://pool/vm-9017-cloudinit",
+            "file:/tmp/vm-9017-cloudinit",
+            "nbd:pool/vm-9017-cloudinit",
+        ):
+            with self.subTest(source=source), self.assertRaises(MODULE.RefusalError):
+                MODULE._validate_ci_media_source(source, expected_vmid=9017)
+
+    def test_qemu_img_info_forces_raw_and_rejects_nonraw_or_backing(self):
+        fake = CloudInitFakeRunner()
+        valid = "rbd:pool/vm-9017-cloudinit"
+        info = MODULE._qemu_img_info(fake, valid)
+        self.assertEqual(info["format"], "raw")
+        info_call = next(call[1] for call in fake.calls if call[0] == "run")
+        self.assertEqual(info_call[:5], ["qemu-img", "info", "--output=json", "-f", "raw"])
+        self.assertEqual(info_call[-1], valid)
+
+        fake.qemu_info = {"format": "qcow2", "virtual-size": 4 * 1024 * 1024}
+        with self.assertRaises(MODULE.RefusalError):
+            MODULE._qemu_img_info(fake, valid)
+        fake.qemu_info = {
+            "format": "raw",
+            "virtual-size": 4 * 1024 * 1024,
+            "backing-filename": "base.raw",
+        }
+        with self.assertRaises(MODULE.RefusalError):
+            MODULE._qemu_img_info(fake, valid)
 
 
 if __name__ == "__main__":

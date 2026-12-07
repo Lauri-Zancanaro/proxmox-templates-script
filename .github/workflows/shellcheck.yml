@@ -8,6 +8,7 @@ on:
       - '**.env'
       - '**.env.example'
       - '**.py'
+      - '.github/workflows/shellcheck.yml'
   pull_request:
     branches: [ main ]
     paths:
@@ -15,6 +16,7 @@ on:
       - '**.env'
       - '**.env.example'
       - '**.py'
+      - '.github/workflows/shellcheck.yml'
 
 jobs:
   shellcheck:
@@ -25,8 +27,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ShellCheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Install validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck xorriso qemu-utils python3-yaml
+          /usr/bin/python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
 
       - name: Run ShellCheck on all scripts
         run: |
@@ -51,11 +56,14 @@ jobs:
           bash tests/test-windows.sh
           bash tests/test-truenas.sh
           bash tests/test-truenas-offline.sh
-          python3 tests/test-truenas-audit.py
-          python3 tests/test-truenas-compare.py
-          python3 tests/test-truenas-bootstrap.py
-          python3 tests/test-truenas-provision.py
-          python3 tests/test-truenas-admin.py
-          python3 tests/test-truenas-provision-admin.py
-          python3 tests/test-truenas-template-data-disk.py
-          python3 -m py_compile scripts/truenas-audit-identity.py scripts/truenas-compare-audits.py scripts/truenas-bootstrap-network.py scripts/truenas-provision-clone.py scripts/truenas-bootstrap-admin.py scripts/truenas-provision-admin.py scripts/truenas-template-data-disk.py
+          /usr/bin/python3 tests/test-truenas-audit.py
+          /usr/bin/python3 tests/test-truenas-compare.py
+          /usr/bin/python3 tests/test-truenas-bootstrap.py
+          /usr/bin/python3 tests/test-truenas-provision.py
+          /usr/bin/python3 tests/test-truenas-admin.py
+          /usr/bin/python3 tests/test-truenas-provision-admin.py
+          /usr/bin/python3 tests/test-truenas-template-data-disk.py
+          /usr/bin/python3 tests/test-truenas-cloudinit.py
+          /usr/bin/python3 tests/test-truenas-cloudinit-admin.py
+          /usr/bin/python3 tests/test-truenas-cloudinit-integration.py
+          /usr/bin/python3 -m py_compile scripts/truenas-audit-identity.py scripts/truenas-compare-audits.py scripts/truenas-bootstrap-network.py scripts/truenas-provision-clone.py scripts/truenas-bootstrap-admin.py scripts/truenas-provision-admin.py scripts/truenas-template-data-disk.py scripts/truenas-cloudinit.py scripts/truenas-provision-cloudinit-admin.py

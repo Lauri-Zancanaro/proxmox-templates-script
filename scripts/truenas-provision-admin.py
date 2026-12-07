@@ -287,7 +287,7 @@ def validate_admin_preflight(state: Mapping[str, Any], current_config: Mapping[s
     # This shared guard proves that the live qm config is exactly the saved
     # target snapshot and re-checks UUID, MAC, serial, bridge, disks and NICs.
     validate_owned_state(state, current_config)
-    if dict(current_config) != dict(target["config"]):
+    if not _CLONE._configs_equal_redacted(target["config"], current_config):
         raise StateError("configuração qm atual não é exatamente a salva")
     if "template" in current_config:
         raise StateError("target não pode ser template")

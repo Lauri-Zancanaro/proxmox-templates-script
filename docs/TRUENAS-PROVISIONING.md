@@ -2,6 +2,12 @@
 
 O comando `provision-truenas` coordena **full clone + preparação offline de identidade + bootstrap nativo por `midclt`**. Não instala Cloud-Init, não usa APT no appliance e não modifica a rede do host. O template de origem permanece desligado e sem primeiro boot do sistema instalado. A primeira versão é **assistida pelo console**: o operador abre o shell Linux da ISO e, depois, do sistema instalado. Anexar a ISO auxiliar não executa scripts sozinho.
 
+Para informar os parâmetros pela **aba Cloud-Init do Proxmox**, sem montar o
+pedido JSON abaixo, use o novo [fluxo de entrada NoCloud](TRUENAS-CLOUDINIT.md).
+Ele lê a mídia real gerada pelo PVE, mantendo preparação offline e middleware
+nativo. Não é instalação de Cloud-Init no TrueNAS. O caminho JSON existente
+continua disponível; não misture etapas ou adapte estados manualmente.
+
 ## Pré-condições
 
 Execute o provisionador como root **no nó PVE que hospeda o template**. Python3, `qm`, `pvesm` e `xorriso` ou `genisoimage` devem estar disponíveis; o script não instala dependências. A origem deve ser template TrueNAS pristine, OVMF/q35, com boot `scsi0` de32GiB + EFI e serial `MANUS-TN-<VMID>`, em um destes layouts: sem disco de dados ou com `scsi1` vazio de32GiB e serial `MANUS-TN-DATA-<VMID>`. Não use como origem um clone já inicializado e não repita a personalização offline em uma VM já bootada.
@@ -229,7 +235,7 @@ releases/upgrades permanecem.
 
 ## 5. Administrador individual pelo middleware nativo
 
-A etapa administrativa é uma CLI separada, `scripts/truenas-provision-admin.py`. Ela usa o `state.json` já em `network_applied`, confere a configuração exata do clone e não executa `qm set`, bootstrap de rede ou preparação offline. O template continua sem administrador predefinido. Esta implementação está fixada no TrueNAS CE25.10.8 e no primeiro administrador **`truenas_admin`**, com senha própria por instância. Não permite nome arbitrário, reset de senha ou substituição de administrador inesperado.
+A etapa administrativa é uma CLI separada, `scripts/truenas-provision-admin.py`. Ela usa o `state.json` já em `network_applied`, confere a configuração exata do clone e não executa `qm set`, bootstrap de rede ou preparação offline. O template continua sem administrador predefinido. Esta implementação está fixada no TrueNAS CE25.10.8 e no primeiro administrador **`truenas_admin`**, com senha escolhida pelo operador. A entrada NoCloud também oferece senha inicial comum configurada uma vez em arquivo privado, conforme o [novo guia](TRUENAS-CLOUDINIT.md). Não permite nome arbitrário, reset de senha ou substituição de administrador inesperado.
 
 Execute no nó PVE como root, com o shell root do clone **já observado na serial**. O fluxo de rede redireciona o shell para essa serial; `--serial-shell` não abre um shell nem deve ser usado para adivinhar menus. Após um reboot, escolha **Open Linux Shell** no menu realmente observado: no25.10.8 sem administrador era a opção7; depois do cadastro o menu mudou e passou à **opção8**. Redirecione a shell root à serial antes de chamar a CLI administrativa. Ela exige `--console-ready --serial-shell` e não injeta senhas pelo teclado VGA.
 
@@ -249,7 +255,7 @@ python3 scripts/truenas-provision-admin.py \
   --state /root/truenas-provision/9020/state.json --operation apply
 ```
 
-Na primeira aplicação, use uma senha exclusiva de um gerenciador de senhas. A entrada é um JSON de uma linha, exatamente `{"password":"..."}`, terminado por LF. Nunca passe a senha em argv, variável de comando, manifesto/ISO, Git ou relatório. Este exemplo coleta pelo terminal sem eco e envia o JSON diretamente ao stdin do provisionador; não imprime a senha no terminal:
+Na primeira aplicação desta CLI, a entrada é um JSON de uma linha, exatamente `{"password":"..."}`, terminado por LF. Nunca passe a senha em argv, variável de comando, manifesto/ISO, Git ou relatório. Este exemplo coleta pelo terminal sem eco e envia o JSON diretamente ao stdin do provisionador; não imprime a senha no terminal. Para entrada interativa sem montar esse JSON ou para senha provisória comum, use a CLI administrativa NoCloud do novo guia:
 
 ```bash
 set -o pipefail

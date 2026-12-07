@@ -167,7 +167,8 @@ Para cada instância, faça um **full clone** e siga a receita de
 serial único `MANUS-TN-ID` no `scsi0` sem trocar as opções do volume, e, quando
 a origem tiver `scsi1`, serial de dados `MANUS-TN-DATA-<VMID>` sem formatá-lo;
 SMBIOS/MAC novos verificados, ISO oficial em `ide2`, ISO auxiliar criada na
-etapa `prepare` no nó PVE em `ide3`, JSON exato por VM e personalização offline antes do
+etapa de preparação no nó PVE em `ide3`, parâmetros por JSON ou pela
+[entrada NoCloud](docs/TRUENAS-CLOUDINIT.md) e personalização offline antes do
 primeiro boot. Não use **Clone GUI → boot direto**. O módulo `truenas-2510`
 não cria o clone e não instala o sistema automaticamente. O novo provisionador
 abaixo coordena a clonagem e o bootstrap de uma base já pré-instalada. Ele
@@ -225,6 +226,16 @@ O [guia de provisionamento](docs/TRUENAS-PROVISIONING.md) contém o pedido JSON,
 comandos completos, pré-checagens, guards, gerência restrita, rollback de
 interface com compensação explícita de DNS/hostname/domínio e verificação
 após reboot. Testes locais não substituem homologação real de rede.
+
+Como alternativa ao JSON manual, o [guia de entrada Cloud-Init](docs/TRUENAS-CLOUDINIT.md)
+usa `create-cloudinit` para criar o clone parado com o drive do PVE e
+`prepare-cloudinit` para ler a mídia NoCloud real após preencher a aba da GUI.
+O fluxo mantém identidade offline antes do primeiro boot e aplicação pelo
+middleware TrueNAS: não instala Cloud-Init no appliance. Uma CLI administrativa
+separada aceita entrada oculta ou senha inicial comum em arquivo privado 0600,
+sem senha fixa no código/template e sem usar o hash do PVE como senha literal.
+Essa integração é nova e tem testes locais/CI; ainda requer homologação em
+novo clone real, sem alterar os resultados históricos abaixo.
 
 Em05/12/2026, o novo full clone9017 validou `success_apply`, `no_op` e
 `verify_ok` após reboot, com identidade/rede persistentes e origem intacta.
