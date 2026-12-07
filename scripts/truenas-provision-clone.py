@@ -2370,6 +2370,81 @@ def _validate_seed_request(state: Mapping[str, Any], seed: Mapping[str, Any]) ->
     return {key: request[key] for key in sorted(REQUEST_KEYS)}
 
 
+def _canonical_frozen_request(value: Any, label: str) -> Dict[str, Any]:
+    """Validar novamente um request persistido antes de qualquer exceção de hash."""
+    if not isinstance(value, dict) or set(value) != REQUEST_KEYS:
+        raise StateError(f"{label} não possui as oito chaves")
+    try:
+        normalize_request(value)
+    except ProvisionError:
+        raise StateError(f"{label} inválido") from None
+    return {key: value[key] for key in sorted(REQUEST_KEYS)}
+
+
+def _validate_frozen_cloudinit_request(
+    state: Mapping[str, Any], ci: Mapping[str, Any], seed: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Exigir igualdade exata entre seed, ``cloudinit.request`` e ``state.request``."""
+    seed_request = _validate_seed_request(state, seed)
+    ci_request = _canonical_frozen_request(ci.get("request"), "request cloudinit congelado")
+    state_request = _canonical_frozen_request(state.get("request"), "request state congelado")
+    if seed_request != ci_request or ci_request != state_request:
+        raise StateError("request Cloud-Init mudou após o congelamento")
+    return seed_request
+
+
+def _validate_cloudinit_read_credentials(ci: Mapping[str, Any], seed: Mapping[str, Any]) -> str:
+    """Validar identidade/tipo da credencial sem persistir ou comparar segredos em logs."""
+    if ci.get("username") != CI_USERNAME or seed.get("username") != CI_USERNAME:
+        raise StateError("usuário Cloud-Init mudou após o congelamento")
+    frozen_kind = ci.get("password_kind")
+    seed_kind = seed.get("password_kind")
+    if frozen_kind not in {"hash", "unset", "plaintext"} or seed_kind not in {
+        "hash",
+        "unset",
+        "plaintext",
+    }:
+        raise StateError("metadados de credencial Cloud-Init inválidos")
+    if seed_kind != frozen_kind:
+        raise StateError("metadados de credencial Cloud-Init mudaram")
+    password = seed.get("password")
+    if seed_kind == "unset":
+        if password is not None:
+            raise StateError("senha unset deve ser nula")
+    elif not isinstance(password, str) or not password:
+        raise StateError("senha Cloud-Init ausente")
+    return str(seed_kind)
+
+
+def _validate_frozen_cloudinit_media_size(ci: Mapping[str, Any], media_meta: Mapping[str, Any]) -> None:
+    """Exigir o mesmo tamanho real e manter os limites raw já verificados pelo qemu-img."""
+    frozen_size = ci.get("media_size")
+    current_size = media_meta.get("size")
+    valid_size = lambda value: (
+        isinstance(value, int) and not isinstance(value, bool) and 0 < value <= CI_MAX_MEDIA_BYTES
+    )
+    if not valid_size(frozen_size):
+        raise StateError("state não contém media_size raw inteiro congelado")
+    if not valid_size(current_size):
+        raise StateError("mídia Cloud-Init possui tamanho raw inválido")
+    if current_size != frozen_size:
+        raise StateError("tamanho da mídia Cloud-Init mudou")
+
+    info = media_meta.get("info")
+    if not isinstance(info, dict) or info.get("format") != "raw":
+        raise StateError("CloudInitDrive não permaneceu raw")
+    virtual_size = info.get("virtual-size", info.get("virtual_size"))
+    if (
+        isinstance(virtual_size, bool)
+        or not isinstance(virtual_size, int)
+        or virtual_size <= 0
+        or virtual_size > CI_MAX_MEDIA_BYTES
+    ):
+        raise StateError("virtual-size raw da mídia Cloud-Init inválido")
+    if any(info.get(key) for key in ("backing-filename", "full-backing-filename", "backing_file")):
+        raise StateError("CloudInitDrive não pode possuir backing file")
+
+
 def _validate_cloudinit_cdrom(value: str, expected_volume: str) -> None:
     volume, options = _split_options(value)
     fields = _options_map(options)
@@ -2583,7 +2658,9 @@ def read_cloudinit_seed(state_path: os.PathLike[str] | str, runner: Optional[Any
 
     O retorno contém a senha somente na memória do chamador. Nenhuma parte do
     objeto é serializada pelo host e o método exige state estabilizado,
-    snapshot owned, fingerprint de configuração e hash de mídia inalterado.
+    snapshot owned, fingerprint de configuração e hash de mídia inalterado,
+    exceto quando o PVE reconstrói uma mídia sem credencial: nesse único caso,
+    o conteúdo NoCloud estrito e o tamanho raw congelado precisam ser iguais.
     """
     path = Path(state_path).resolve()
     state = read_state(path)
@@ -2612,15 +2689,36 @@ def read_cloudinit_seed(state_path: os.PathLike[str] | str, runner: Optional[Any
             validation_host=validation_host,
             validation_port=validation_port,
         )
-        if str(seed.get("media_sha256", "")).lower() != str(ci["media_sha256"]).lower():
+        # Validar primeiro o conteúdo estrito e os metadados de credencial. A
+        # ordem é intencional: só um seed semanticamente idêntico e sem senha
+        # pode seguir para a exceção de bytes reconstruídos pelo PVE.
+        _validate_frozen_cloudinit_request(state, ci, seed)
+        password_kind = _validate_cloudinit_read_credentials(ci, seed)
+        _validate_frozen_cloudinit_media_size(ci, media_meta)
+
+        media_hash = str(seed.get("media_sha256", "")).lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", media_hash):
+            raise StateError("hash da mídia Cloud-Init inválido")
+        frozen_hash = str(ci["media_sha256"]).lower()
+        if media_hash == frozen_hash:
+            media_validation = "byte_exact"
+        elif (
+            password_kind == "unset"
+            and ci.get("password_kind") == "unset"
+            and seed.get("password") is None
+            and seed.get("username") == CI_USERNAME
+        ):
+            # Não é uma prova de que somente timestamps mudaram. O parser já
+            # conferiu o conteúdo suportado; o tamanho, raw/backing e todos os
+            # guards de state/configuração também foram conferidos acima.
+            media_validation = "credential_free_semantic_match"
+        else:
             raise StateError("hash da mídia Cloud-Init mudou")
-        request = _validate_seed_request(state, seed)
-        if request != ci.get("request"):
-            raise StateError("request Cloud-Init mudou após o congelamento")
-        if seed.get("username") != CI_USERNAME or seed.get("password_kind") != ci.get("password_kind"):
-            raise StateError("metadados de credencial Cloud-Init mudaram")
-        if int(media_meta["size"]) > CI_MAX_MEDIA_BYTES:
-            raise StateError("mídia Cloud-Init excede limite")
+
+        # Metadados de diagnóstico ficam somente no objeto em memória. Não
+        # reescrever state/media_sha/phase e não devolver qualquer segredo novo.
+        seed["media_validation"] = media_validation
+        seed["frozen_media_sha256"] = frozen_hash
         return seed
     finally:
         _cleanup_cloudinit_media(temporary_dir)

@@ -148,6 +148,14 @@ Sem `--initial-password-file`, o comando pergunta a senha em entrada oculta some
 
 O cadastro usa `user.setup_local_administrator` nativo, com login `truenas_admin`, sem reset de conta existente, sem senha de root ou SSH habilitados. [4] Um no-op não lê o arquivo nem pede senha. Em falha, preserve o recibo e não repita o cadastro às cegas.
 
+### Releitura após o primeiro boot e reconstrução da mídia
+
+O PVE 8.4 pode reconstruir os bytes do CloudInitDrive quando a VM é iniciada. Por isso, uma releitura pode encontrar `media_sha256` diferente mesmo quando os três arquivos NoCloud suportados continuam semanticamente iguais. Isso **não** permite afirmar que somente timestamps mudaram: neste fluxo não há uma ISO original exportada para essa prova.
+
+`read_cloudinit_seed` primeiro valida estritamente `request` do parser, `cloudinit.request` e `state.request` (iguais entre si), `username`, `password_kind` e o formato da senha. Também conserva todos os guards de ownership/configuração, compara o `media_size` congelado com o tamanho raw atual usando inteiro real (não `bool`) e exige raw sem backing dentro do limite de 16 MiB. Somente se todos esses checks passarem e `password_kind` for `unset` nos dois lados, com `password: null`, a diferença de bytes é classificada como `credential_free_semantic_match`. Hashes ou plaintext continuam exigindo igualdade byte a byte; qualquer senha introduzida, request alterado, tamanho divergente, mídia não-raw/backing, alteração de configuração/integridade ou desvio de ownership é recusado.
+
+O retorno dessa leitura contém apenas em memória `media_validation` (`byte_exact` ou `credential_free_semantic_match`) e `frozen_media_sha256`. A leitura não reescreve `state.json`, `cloudinit.media_sha256` ou `phase`, não chama `qm cloudinit update` e não regenera/adota configuração. O wrapper administrativo consome o objeto em memória e continua limpando sua referência ao terminar; nenhum segredo é gravado como metadado.
+
 ## 6. Conferir antes da entrega
 
 Acesse a WebUI pelo IP configurado e entre como `truenas_admin`. Antes de trocar a senha provisória, faça reboot gracioso **somente do clone**, observe novamente a shell root serial e use os verificadores:

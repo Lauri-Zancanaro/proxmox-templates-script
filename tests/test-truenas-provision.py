@@ -1684,6 +1684,52 @@ class CloudInitFlowTests(unittest.TestCase):
                 )
             )
 
+    def test_unset_reconstructed_media_is_read_only_and_reports_semantic_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, fake, _ = self._create(root)
+            request_value = cloudinit_request()
+            seed = {
+                "request": request_value,
+                "username": "truenas_admin",
+                "password_kind": "unset",
+                "password": None,
+                "media_sha256": "a" * 64,
+            }
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "_check_dependencies"
+            ), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ), mock.patch.object(MODULE, "read_seed_iso", return_value=seed), mock.patch.object(
+                MODULE.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+            ):
+                MODULE._run_prepare_cloudinit(
+                    str(work / "state.json"),
+                    apply=True,
+                    runner=fake,
+                )
+
+            state_path = work / "state.json"
+            state_bytes = state_path.read_bytes()
+            before = len(fake.calls)
+            reconstructed = dict(seed)
+            reconstructed["media_sha256"] = "b" * 64
+            with mock.patch.object(MODULE, "read_seed_iso", return_value=reconstructed):
+                returned = MODULE.read_cloudinit_seed(state_path, runner=fake)
+
+            self.assertEqual(returned["media_validation"], "credential_free_semantic_match")
+            self.assertEqual(returned["frozen_media_sha256"], "a" * 64)
+            self.assertEqual(returned["password"], None)
+            self.assertEqual(state_path.read_bytes(), state_bytes)
+            self.assertFalse(
+                any(
+                    call[0] == "run" and call[1][:3] == ["qm", "cloudinit", "update"]
+                    for call in fake.calls[before:]
+                )
+            )
+
     def test_prepare_cloudinit_rejects_non_ci_edits_and_arbitrary_ide3_and_failed_state(self):
         for mutation in ("memory", "ide3"):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:

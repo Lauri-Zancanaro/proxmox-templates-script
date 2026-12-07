@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -75,18 +76,33 @@ class LocalMediaRunner(BASE.FakeRunner):
             return result.stdout.strip()
         return super().run(args, **kwargs)
 
-    def write_seed(self, root, stored_hash):
+    def _build_seed_iso(self, data, size=4 * 1024 * 1024):
+        subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-V", "CIDATA",
+                        "-o", str(self.seed_path), str(data)],
+                       check=True, capture_output=True)
+        with self.seed_path.open("ab") as stream:
+            stream.truncate(size)
+
+    def write_seed(self, root, stored_hash=None, *, password_kind="hash"):
         config = self.configs[9017]
-        config.update({"cipassword": stored_hash, "ipconfig0": "ip=192.0.2.51/24,gw=192.0.2.1",
+        if password_kind == "hash":
+            config["cipassword"] = stored_hash
+        elif password_kind == "unset":
+            config.pop("cipassword", None)
+        else:
+            raise AssertionError("fixture só grava hash ou unset inicialmente")
+        config.update({"ipconfig0": "ip=192.0.2.51/24,gw=192.0.2.1",
                        "nameserver": "192.0.2.53", "searchdomain": "lab.example"})
         data = root / "seed-files"
         data.mkdir()
         (data / "meta-data").write_text("instance-id: 0123456789abcdef0123456789abcdef01234567\n")
+        password_line = f"password: {stored_hash}\n" if password_kind == "hash" else ""
         (data / "user-data").write_text(
             "#cloud-config\n"
             f"hostname: {config['name']}\nmanage_etc_hosts: true\n"
             f"fqdn: {config['name']}.lab.example\nuser: truenas_admin\n"
-            f"password: {stored_hash}\nchpasswd:\n  expire: false\n"
+            + password_line
+            + "chpasswd:\n  expire: false\n"
             "users:\n  - default\npackage_upgrade: false\n")
         (data / "network-config").write_text(
             "version: 1\nconfig:\n  - type: physical\n    name: eth0\n"
@@ -95,17 +111,46 @@ class LocalMediaRunner(BASE.FakeRunner):
             "        netmask: '255.255.255.0'\n        gateway: '192.0.2.1'\n"
             "  - type: nameserver\n    address:\n      - '192.0.2.53'\n"
             "    search:\n      - 'lab.example'\n")
-        subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-V", "CIDATA",
-                        "-o", str(self.seed_path), str(data)],
-                       check=True, capture_output=True)
-        with self.seed_path.open("ab") as stream:
-            stream.truncate(4 * 1024 * 1024)
+        self.seed_data = data
+        self._build_seed_iso(data)
+
+    def rebuild_seed(self, *, password_kind="unset", password=None, network_ip="192.0.2.51",
+                     size=4 * 1024 * 1024):
+        """Reconstruir somente a mídia, sem tocar em qm/state, para simular PVE."""
+        data = self.seed_data
+        config = self.configs[9017]
+        if password_kind == "unset":
+            password_line = ""
+        elif password_kind == "plaintext" and isinstance(password, str) and password:
+            password_line = f"password: {password}\n"
+        else:
+            raise AssertionError("fixture de senha inválido")
+        (data / "user-data").write_text(
+            "#cloud-config\n"
+            f"hostname: {config['name']}\nmanage_etc_hosts: true\n"
+            f"fqdn: {config['name']}.lab.example\nuser: truenas_admin\n"
+            + password_line
+            + "chpasswd:\n  expire: false\n"
+            "users:\n  - default\npackage_upgrade: false\n")
+        (data / "network-config").write_text(
+            "version: 1\nconfig:\n  - type: physical\n    name: eth0\n"
+            f"    mac_address: '{HOST._get_mac(config)}'\n"
+            f"    subnets:\n      - type: static\n        address: '{network_ip}'\n"
+            "        netmask: '255.255.255.0'\n        gateway: '192.0.2.1'\n"
+            "  - type: nameserver\n    address:\n      - '192.0.2.53'\n"
+            "    search:\n      - 'lab.example'\n")
+        # xorriso records source mtimes in the ISO directory records. Changing
+        # them keeps the three parsed files identical while forcing a new raw
+        # byte hash, without relying on an unverified timestamp-only claim.
+        for item in data.iterdir():
+            os.utime(item, (1, 1))
+        self._build_seed_iso(data, size=size)
 
 
 @unittest.skipUnless(shutil.which("xorriso") and shutil.which("qemu-img") and READER.yaml,
                      "xorriso, qemu-img e PyYAML necessários")
 class RealMediaIntegrationTests(unittest.TestCase):
-    def prepare(self, root):
+    def prepare(self, root, *, password_kind="hash"):
         runner = LocalMediaRunner(root)
         work = root / "work"
         with mock.patch.object(HOST, "_ensure_root"), mock.patch.object(HOST, "_check_dependencies"), \
@@ -117,12 +162,17 @@ class RealMediaIntegrationTests(unittest.TestCase):
                 pve_config_root=str(root / "fake-pve"), apply=True)
             self.assertEqual(created["phase"], "cloudinit_pending")
             password = "test-" + secrets.token_hex(12)
-            stored = READER._crypt_with_python(password, "$6$integration$")
-            if stored is None:
-                stored = READER._crypt_with_ctypes(password, "$6$integration$")
-            if not stored or not stored.startswith("$6$"):
-                self.skipTest("libcrypt SHA512 ausente")
-            runner.write_seed(root, stored)
+            stored = None
+            if password_kind == "hash":
+                stored = READER._crypt_with_python(password, "$6$integration$")
+                if stored is None:
+                    stored = READER._crypt_with_ctypes(password, "$6$integration$")
+                if not stored or not stored.startswith("$6$"):
+                    self.skipTest("libcrypt SHA512 ausente")
+                runner.write_seed(root, stored)
+            else:
+                password = None
+                runner.write_seed(root, password_kind="unset")
             result = HOST._run_prepare_cloudinit(str(work / "state.json"), apply=True, runner=runner)
         self.assertEqual(result["phase"], "tools_attached")
         return runner, work, password, stored
@@ -148,6 +198,8 @@ class RealMediaIntegrationTests(unittest.TestCase):
             before = len(runner.calls)
             seed = HOST.read_cloudinit_seed(state_path, runner=runner)
             self.assertTrue(READER.verify_password(password, seed["password"]))
+            self.assertEqual(seed["media_validation"], "byte_exact")
+            self.assertEqual(seed["frozen_media_sha256"], state["cloudinit"]["media_sha256"])
             self.assertNotIn(("run", ["qm", "cloudinit", "update", "9017"]), runner.calls[before:])
             self.assertEqual(sum(call[0] == "run" and call[1][:2] == ["qm", "clone"]
                                  for call in runner.calls), 1)
@@ -173,6 +225,51 @@ class RealMediaIntegrationTests(unittest.TestCase):
             admin_config["cipassword"] = "changed-after-freeze"
             with self.assertRaises(NATIVE.StateError):
                 NATIVE.validate_admin_preflight(admin_state, admin_config, runner)
+
+    def test_unset_rebuilt_iso_accepts_semantic_match_and_rejects_credential_request_or_size_drift(self):
+        with tempfile.TemporaryDirectory(prefix="tn-ci-unset-") as directory:
+            root = Path(directory)
+            runner, work, _, _ = self.prepare(root, password_kind="unset")
+            state_path = work / "state.json"
+            frozen_state_bytes = state_path.read_bytes()
+            frozen = HOST.read_state(state_path)
+            frozen_hash = frozen["cloudinit"]["media_sha256"]
+
+            runner.rebuild_seed()
+            rebuilt_hash = HOST.sha256_file(runner.seed_path)
+            self.assertNotEqual(rebuilt_hash, frozen_hash)
+            before = len(runner.calls)
+            seed = HOST.read_cloudinit_seed(state_path, runner=runner)
+            self.assertEqual(seed["password_kind"], "unset")
+            self.assertIsNone(seed["password"])
+            self.assertEqual(seed["media_validation"], "credential_free_semantic_match")
+            self.assertEqual(seed["frozen_media_sha256"], frozen_hash)
+            self.assertEqual(state_path.read_bytes(), frozen_state_bytes)
+            self.assertFalse(
+                any(
+                    call[0] == "run" and call[1][:3] == ["qm", "cloudinit", "update"]
+                    for call in runner.calls[before:]
+                )
+            )
+
+            for label, kwargs in (
+                ("password_introduced", {"password_kind": "plaintext", "password": "not-written-to-state"}),
+                ("request_changed", {"network_ip": "192.0.2.52"}),
+                ("wrong_size", {"size": 8 * 1024 * 1024}),
+            ):
+                with self.subTest(mutation=label):
+                    runner.rebuild_seed(**kwargs)
+                    before = len(runner.calls)
+                    with self.assertRaises(HOST.StateError) as raised:
+                        HOST.read_cloudinit_seed(state_path, runner=runner)
+                    self.assertNotIn("not-written-to-state", str(raised.exception))
+                    self.assertEqual(state_path.read_bytes(), frozen_state_bytes)
+                    self.assertFalse(
+                        any(
+                            call[0] == "run" and call[1][:3] == ["qm", "cloudinit", "update"]
+                            for call in runner.calls[before:]
+                        )
+                    )
 
     def test_real_media_tamper_is_refused_without_regeneration(self):
         with tempfile.TemporaryDirectory(prefix="tn-ci-integration-") as directory:
