@@ -571,7 +571,9 @@ def _validate_cloudinit_drive(
         raise StateError("CloudInitDrive não pertence ao storage/VMID solicitado")
     if expected_volume is not None and canonical != expected_volume:
         raise StateError("CloudInitDrive mudou o volume owned")
-    if fields != {"media": "cdrom", "size": "4M"}:
+    if fields.get("media") != "cdrom" or set(fields) - {"media", "size"}:
+        raise StateError("ide0 CloudInitDrive deve ser media=cdrom,size=4M")
+    if "size" in fields and fields["size"] != "4M":
         raise StateError("ide0 CloudInitDrive deve ser media=cdrom,size=4M")
     return canonical
 
@@ -778,6 +780,34 @@ def atomic_write_json(path: os.PathLike[str] | str, value: Mapping[str, Any], mo
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
+
+
+def _write_exclusive_snapshot(path: os.PathLike[str] | str, content: bytes) -> Path:
+    """Preservar um registro imutável sem substituir prova existente."""
+    target = Path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd: Optional[int] = None
+    try:
+        fd = os.open(target, flags, 0o600)
+        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(target, 0o600)
+    except FileExistsError as exc:
+        raise RefusalError("snapshot de recuperação já existe; não sobrescrever prova") from exc
+    except BaseException:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            target.unlink()
+        raise
+    return target
 
 
 def read_state(path: os.PathLike[str] | str) -> Dict[str, Any]:
@@ -2000,6 +2030,286 @@ def create_cloudinit(**kwargs: Any) -> Dict[str, Any]:
     return _run_create_cloudinit(**kwargs)
 
 
+_RECOVERY_FAILURE_MESSAGE = "ide0 CloudInitDrive deve ser media=cdrom,size=4M"
+
+
+def _validate_cloudinit_recovery_state(state: Mapping[str, Any], state_path: Path) -> Dict[str, Any]:
+    """Validar o único registro failed que pode receber recuperação operacional."""
+    if state.get("phase") != "failed":
+        raise StateError("recover-cloudinit-create exige state na fase failed")
+    if state.get("origin_request") != "cloudinit":
+        raise StateError("state failed não pertence ao fluxo Cloud-Init GUI")
+    vmid = state.get("vmid")
+    source_vmid = state.get("source_vmid")
+    if (
+        isinstance(vmid, bool)
+        or not isinstance(vmid, int)
+        or isinstance(source_vmid, bool)
+        or not isinstance(source_vmid, int)
+        or vmid == source_vmid
+    ):
+        raise StateError("state failed possui VMIDs inválidos")
+    ownership = state.get("ownership")
+    if ownership != {
+        "kind": "truenas-provision-clone/cloudinit",
+        "vmid": vmid,
+        "source_vmid": source_vmid,
+    }:
+        raise StateError("state failed não prova ownership Cloud-Init")
+    saved_work = state.get("work_dir")
+    if not isinstance(saved_work, str) or Path(saved_work).resolve() != state_path.parent:
+        raise StateError("state failed não pertence ao work-dir do state")
+    error = state.get("error")
+    if not isinstance(error, dict) or error.get("type") != "StateError" or error.get("message") != _RECOVERY_FAILURE_MESSAGE:
+        raise StateError("state failed não contém a falha CloudInitDrive recuperável")
+    if not isinstance(state.get("failed_utc"), str) or not state.get("failed_utc"):
+        raise StateError("state failed não contém failed_utc")
+    if "recovery_metadata" in state:
+        raise StateError("state já possui tentativa de recuperação registrada")
+
+    boot_guard = state.get("boot_guard")
+    if (
+        not isinstance(boot_guard, dict)
+        or set(boot_guard) != {"never_started", "marker"}
+        or boot_guard.get("never_started") is not True
+        or boot_guard.get("marker") != "not_started"
+    ):
+        raise StateError("state não prova never_started com marcador explícito")
+    ci = _cloudinit_info(state)
+    if set(ci) != {
+        "volume",
+        "username",
+        "frozen",
+        "media_sha256",
+        "config_integrity",
+        "request",
+        "password_kind",
+        "boot_marker",
+    }:
+        raise StateError("state Cloud-Init contém campos inesperados antes da recuperação")
+    if state.get("ci_state") != dict(ci):
+        raise StateError("alias Cloud-Init diverge do state owned")
+    expected_shorthand = f"{state.get('storage')}:cloudinit"
+    if (
+        ci.get("volume") != expected_shorthand
+        or ci.get("frozen") is not False
+        or ci.get("media_sha256") is not None
+        or ci.get("config_integrity") is not None
+        or ci.get("request") is not None
+        or ci.get("password_kind") is not None
+        or ci.get("boot_marker") != "not_started"
+    ):
+        raise StateError("state Cloud-Init já possui progresso e não é recuperável")
+    if (
+        state.get("request") is not None
+        or state.get("manifest") != {}
+        or state.get("manifest_sha256") is not None
+        or state.get("tools_iso") != {}
+        or state.get("hashes") != {}
+        or state.get("output") != {}
+    ):
+        raise StateError("state Cloud-Init já possui request, mídia ou progresso")
+
+    target = state.get("target")
+    if not isinstance(target, dict) or target.get("vmid") != vmid or not isinstance(target.get("config"), dict):
+        raise StateError("state failed sem snapshot owned do target")
+    saved_config = target["config"]
+    if not saved_config:
+        raise StateError("snapshot failed do target vazio")
+    if any(key in saved_config for key in ("ide0", "ide2", "ide3")):
+        raise StateError("snapshot failed já contém mídia; não é a falha conhecida")
+    if target.get("ide0") is not None or target.get("ide2") is not None or target.get("ide3") is not None:
+        raise StateError("snapshot failed registra mídia inesperada")
+    for key, value in _target_snapshot(saved_config).items():
+        if not _config_values_equal(key, target.get(key), value):
+            raise StateError(f"snapshot failed do target diverge: {key}")
+    source = state.get("source")
+    if not isinstance(source, dict) or source.get("vmid") != source_vmid or not isinstance(source.get("config"), dict):
+        raise StateError("state failed sem snapshot da source")
+    official = state.get("official_iso")
+    if not isinstance(official, dict) or official.get("volume") != state.get("iso_volume"):
+        raise StateError("state failed sem ISO oficial owned")
+    if state.get("storage") is None or state.get("iso_volume") is None:
+        raise StateError("state failed sem storage/ISO owned")
+    if saved_config.get("boot") != "order=scsi0":
+        raise StateError("snapshot failed não possui boot source order=scsi0")
+    return {
+        "ci": ci,
+        "target": target,
+        "saved_config": saved_config,
+        "source": source,
+        "official": official,
+        "vmid": int(vmid),
+        "source_vmid": int(source_vmid),
+        "canonical_volume": f"{state['storage']}:vm-{int(vmid)}-cloudinit",
+    }
+
+
+def _validate_cloudinit_recovery_config(
+    state: Mapping[str, Any],
+    config: Mapping[str, str],
+    *,
+    allowed_boot: Sequence[str],
+) -> str:
+    """Validar configuração atual permitindo diferenças somente nos três campos da retomada."""
+    target = state.get("target")
+    if not isinstance(target, dict) or not isinstance(target.get("config"), dict):
+        raise StateError("state failed sem snapshot owned do target")
+    saved = target["config"]
+    vmid = int(state["vmid"])
+    canonical_volume = f"{state['storage']}:vm-{vmid}-cloudinit"
+    for key in set(saved) | set(config):
+        if key in {"ide0", "ide2", "boot"}:
+            continue
+        if not _config_values_equal(key, saved.get(key), config.get(key)):
+            raise StateError(f"configuração recovery mudou campo não autorizado: {key}")
+    if config.get("boot") not in set(allowed_boot):
+        raise StateError("boot da recuperação não está no conjunto PVE esperado")
+    canonical = _validate_cloudinit_drive(
+        config.get("ide0", ""),
+        vmid=vmid,
+        storage=str(state["storage"]),
+        expected_volume=canonical_volume,
+    )
+    _validate_cloudinit_cdrom(config.get("ide2", ""), str(state["iso_volume"]))
+    validation_config = dict(config)
+    validation_config["boot"] = "order=scsi0"
+    validate_target_config(
+        validation_config,
+        vmid=vmid,
+        name=str(target.get("name")),
+        product_uuid=target.get("uuid") or None,
+        mac=target.get("mac") or None,
+        serial=target.get("serial") or None,
+        data_serial=target.get("data_serial") or None,
+        bridge=state.get("bridge") or None,
+        allow_cloudinit_drive=True,
+        cloudinit_volume=canonical_volume,
+    )
+    return canonical
+
+
+def _validate_recovery_cloudinit_media(state: Mapping[str, Any], runner: Any, canonical_volume: str) -> Dict[str, Any]:
+    """Resolver o volid owned e validar o tamanho físico, sem exportar nem ler seed."""
+    resolved = str(runner.pvesm_path(canonical_volume)).strip()
+    source = _validate_ci_media_source(
+        resolved,
+        expected_vmid=int(state["vmid"]),
+        expected_volume=canonical_volume,
+    )
+    info = _qemu_img_info(runner, source)
+    if info.get("virtual-size") != 4 * 1024 * 1024 and info.get("virtual_size") != 4 * 1024 * 1024:
+        raise RefusalError("CloudInitDrive da recuperação deve possuir virtual-size exatamente 4MiB")
+    return info
+
+
+def recover_cloudinit_create(
+    state_file: os.PathLike[str] | str,
+    *,
+    apply: bool = False,
+    confirm_never_started: bool = False,
+    runner: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Completar somente a falha conhecida após clone, rekey e anexação de mídias."""
+    state_path = Path(state_file).resolve()
+    state = read_state(state_path)
+    _validate_cloudinit_recovery_state(state, state_path)
+    if not apply:
+        return {
+            "result": "plan",
+            "dry_run": True,
+            "recovery": "cloudinit_create_failed_boot_only",
+            "state": str(state_path),
+            "phase": state["phase"],
+            "vmid": int(state["vmid"]),
+            "name": state["target"]["name"],
+            "actions": [
+                "confirmar source pristine/stopped, target stopped e snapshot owned exato",
+                "validar ISO oficial e CloudInitDrive raw de exatamente 4MiB",
+                "salvar backup exclusivo do state failed",
+                "executar somente qm set target --boot order=ide2 e validar read-back",
+            ],
+        }
+    if confirm_never_started is not True:
+        raise RefusalError("recover-cloudinit-create exige --confirm-never-started explícito")
+    _ensure_root()
+    runner = runner or CommandRunner()
+    work = state_path.parent
+    mutation_started = False
+    with ProcessLock(work / ".lock"):
+        state = read_state(state_path)
+        details = _validate_cloudinit_recovery_state(state, state_path)
+        try:
+            _validate_cloudinit_source_unchanged(state, runner)
+            _require_stopped(details["vmid"], runner)
+            current = parse_qm_config(runner.qm_config(details["vmid"]))
+            canonical = _validate_cloudinit_recovery_config(
+                state,
+                current,
+                allowed_boot=("order=scsi0", "order=scsi0;ide2"),
+            )
+            _validate_recovery_cloudinit_media(state, runner, canonical)
+
+            snapshot_path = work / "recovery-failed-state.json"
+            snapshot_content = state_path.read_bytes()
+            _write_exclusive_snapshot(snapshot_path, snapshot_content)
+            original_error = dict(state["error"])
+            recovery_metadata: Dict[str, Any] = {
+                "action": "recover-cloudinit-create",
+                "kind": "operational_recovery",
+                "original_error": original_error,
+                "original_failed_utc": state["failed_utc"],
+                "audit_path": str(snapshot_path),
+                "failed_snapshot": str(snapshot_path),
+                "confirm_never_started": True,
+                "preflight_config": _redact_config(current),
+            }
+            state["recovery_metadata"] = recovery_metadata
+            # A fase permanece failed até a mutação única e seu read-back
+            # concluírem. Isto mantém o checkpoint pré-boot honesto.
+            atomic_write_json(state_path, state)
+
+            mutation_started = True
+            runner.qm_set(details["vmid"], "--boot", "order=ide2")
+            _require_stopped(details["vmid"], runner)
+            readback = parse_qm_config(runner.qm_config(details["vmid"]))
+            expected_readback = dict(current)
+            expected_readback["boot"] = "order=ide2"
+            if not _configs_equal_redacted(expected_readback, readback):
+                raise StateError("read-back da recuperação alterou configuração não autorizada")
+            canonical = _validate_cloudinit_recovery_config(
+                state,
+                readback,
+                allowed_boot=("order=ide2",),
+            )
+            ci = _cloudinit_info(state)
+            ci["volume"] = canonical
+            _sync_cloudinit_alias(state)
+            recovery_metadata["readback_config"] = _redact_config(readback)
+            recovery_metadata["completed_utc"] = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
+            _refresh_target_state(state, readback)
+            state["phase"] = "cloudinit_pending"
+            state["output"] = {
+                "state": str(state_path),
+                "target_vmid": details["vmid"],
+                "target_name": state["target"]["name"],
+                "recovery_audit": str(snapshot_path),
+            }
+            _sync_cloudinit_alias(state)
+            atomic_write_json(state_path, state)
+            return {
+                "result": "cloudinit_create_recovered",
+                "phase": state["phase"],
+                "state": str(state_path),
+                "vmid": details["vmid"],
+                "name": state["target"]["name"],
+            }
+        except BaseException as exc:
+            if mutation_started:
+                _write_failure(state_path, state, exc)
+            raise
+
+
 def _validate_cloudinit_pending_state(
     state: Mapping[str, Any],
     config: Mapping[str, str],
@@ -3071,6 +3381,18 @@ def _parser() -> argparse.ArgumentParser:
     p_create_ci.add_argument("--pve-config-root")
     p_create_ci.add_argument("--apply", action="store_true")
 
+    p_recover_ci = sub.add_parser(
+        "recover-cloudinit-create",
+        help="completar somente falha conhecida de boot após clone/anexação, sem reclonar",
+    )
+    p_recover_ci.add_argument("--state", required=True)
+    p_recover_ci.add_argument("--apply", action="store_true")
+    p_recover_ci.add_argument(
+        "--confirm-never-started",
+        action="store_true",
+        help="atestar explicitamente que o target nunca foi iniciado",
+    )
+
     p_prepare_ci = sub.add_parser(
         "prepare-cloudinit",
         help="ler a mídia GUI Cloud-Init, congelá-la e anexar a ISO auxiliar sem reclonar",
@@ -3163,6 +3485,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 work_dir=args.work_dir,
                 pve_config_root=args.pve_config_root,
                 apply=True,
+            )
+            _emit(result)
+            return 0
+        if args.action == "recover-cloudinit-create":
+            result = recover_cloudinit_create(
+                args.state,
+                apply=args.apply,
+                confirm_never_started=args.confirm_never_started,
             )
             _emit(result)
             return 0

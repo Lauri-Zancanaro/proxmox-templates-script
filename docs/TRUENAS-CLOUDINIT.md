@@ -10,7 +10,7 @@ Execute como **root no nó PVE que hospeda o template**. Para o ambiente deste p
 
 São necessárias as ferramentas host `python3`, `qm`, `pvesm`, `xorriso`, `qemu-img` e o módulo Python `yaml` fornecido por `python3-yaml`. Verifique as dependências no host; não instale pacotes dentro do TrueNAS. A leitura da mídia aceita arquivo local ou volume RBD resolvido pelo PVE, com imagem raw limitada a 16 MiB.
 
-O contrato inicial de criação exige o volume canônico `storage:vm-<VMID>-cloudinit` de 4 MiB, como no RBD usado neste projeto. Volumes de diretório com caminho `VMID/...` e imagens qcow2 não estão incluídos neste fluxo.
+O contrato inicial de criação exige o volume canônico `storage:vm-<VMID>-cloudinit` de 4 MiB, como no RBD usado neste projeto. Em algumas versões do PVE 8.4, o read-back de `ide0` omite o atributo textual `size=4M`; isso é aceito quando `media=cdrom` e o volid owned estão corretos. A mídia física continua sendo validada como raw de no máximo 16 MiB (e, na retomada excepcional abaixo, exatamente 4 MiB). Volumes de diretório com caminho `VMID/...` e imagens qcow2 não estão incluídos neste fluxo.
 
 Os exemplos usam **VMID 9020**, nome `truenas-cliente01` e bridge `vmbr0`. Eles não foram reservados: ajuste antes de executar. Os endereços `192.0.2.*` são apenas documentação, nunca configuração de produção.
 
@@ -32,6 +32,17 @@ python3 scripts/truenas-provision-clone.py create-cloudinit \
 Não faça antes um clone pela GUI: este comando cria o full clone e registra sua origem. Ele mantém o link desconectado e `onboot=0`, cria identidades exclusivas e reserva as mídias de instalação/preparação. A fonte continua pristine, desligada e sem administrador predefinido. **Não inicie o clone nesta etapa.**
 
 O `state.json` é gerado automaticamente como registro interno. Você não precisa montá-lo nem editá-lo.
+
+### Retomada excepcional de uma falha de boot do create
+
+Se uma execução antiga de `create-cloudinit` falhar **exatamente** com `ide0 CloudInitDrive deve ser media=cdrom,size=4M`, preserve o `state.json` failed e confirme no nó que a VM nunca foi iniciada. A retomada aceita somente esse registro owned, com source pristine/stopped, target stopped, `boot_guard.never_started=true` e `marker=not_started`, Cloud-Init ainda não congelado e sem request, ISO auxiliar, hash ou outro progresso:
+
+```bash
+python3 scripts/truenas-provision-clone.py recover-cloudinit-create \
+  --state "$WORK/state.json" --apply --confirm-never-started
+```
+
+O comando verifica novamente a source, a ISO oficial, a identidade/rede/discos e o volid Cloud-Init raw de exatamente 4 MiB. Antes da única mutação (`qm set ... --boot order=ide2`), salva o failed record em um backup novo, privado e não sobrescrevível, e registra o read-back. Não reclona, não rekey-a discos, não exporta nem lê seed, não altera a mídia e não força a fase. Se o estado, a configuração, a ISO ou a prova de nunca iniciado divergirem, ele recusa sem mutação. Não use essa operação em VM que já tenha sido bootada nem para adotar um clone existente; preserve o erro, o backup e os logs originais.
 
 ## 2. Preencher os campos na interface Proxmox
 

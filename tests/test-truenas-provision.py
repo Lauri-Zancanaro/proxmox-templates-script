@@ -234,7 +234,8 @@ class FakeRunner:
         else:
             if key == "ide0" and value.endswith(":cloudinit"):
                 storage = value.rsplit(":", 1)[0]
-                value = f"{storage}:vm-{vmid}-cloudinit,media=cdrom,size=4M"
+                suffix = ",media=cdrom" if getattr(self, "omit_cloudinit_size", False) else ",media=cdrom,size=4M"
+                value = f"{storage}:vm-{vmid}-cloudinit{suffix}"
             self.configs[vmid][key] = value
             if key in {"ide2", "ide3"}:
                 boot = self.configs[vmid].get("boot", "order=scsi0")
@@ -247,6 +248,7 @@ class CloudInitFakeRunner(FakeRunner):
 
     def __init__(self, *, source=None):
         super().__init__(source=source)
+        self.omit_cloudinit_size = False
         self.cloudinit_source = "/dev/fake-cloudinit-drive"
         self.aux_path = None
         self.qemu_info = {"format": "raw", "virtual-size": 4 * 1024 * 1024}
@@ -430,6 +432,39 @@ class PureGuardTests(unittest.TestCase):
         target["agent"] = "enabled=1"
         with self.assertRaises(MODULE.StateError):
             MODULE.validate_target_config(target, vmid=9017, name=target["name"])
+
+    def test_cloudinit_drive_accepts_missing_size_but_rejects_wrong_or_extra_options(self):
+        canonical = "cephfs-lvm:vm-9017-cloudinit"
+        self.assertEqual(
+            MODULE._validate_cloudinit_drive(
+                canonical + ",media=cdrom",
+                vmid=9017,
+                storage="cephfs-lvm",
+                expected_volume=canonical,
+            ),
+            canonical,
+        )
+        self.assertEqual(
+            MODULE._validate_cloudinit_drive(
+                canonical + ",media=cdrom,size=4M",
+                vmid=9017,
+                storage="cephfs-lvm",
+                expected_volume=canonical,
+            ),
+            canonical,
+        )
+        for value in (
+            canonical + ",media=cdrom,size=16M",
+            canonical + ",media=cdrom,cache=none",
+            canonical + ",size=4M",
+        ):
+            with self.subTest(value=value), self.assertRaises(MODULE.StateError):
+                MODULE._validate_cloudinit_drive(
+                    value,
+                    vmid=9017,
+                    storage="cephfs-lvm",
+                    expected_volume=canonical,
+                )
 
     def test_guest_commands_use_matching_audit_and_noncolliding_network_markers(self):
         offline = MODULE._offline_command(9017)
@@ -1284,11 +1319,12 @@ class DryRunAndStateTests(unittest.TestCase):
 
 
 class CloudInitFlowTests(unittest.TestCase):
-    def _create(self, root, *, source=None, name="ci-9017"):
+    def _create(self, root, *, source=None, name="ci-9017", omit_cloudinit_size=False):
         work = root / "work"
         iso = root / "official.iso"
         iso.write_bytes(b"official placeholder")
         fake = CloudInitFakeRunner(source=source)
+        fake.omit_cloudinit_size = omit_cloudinit_size
         fake.cloudinit_source = str(root / "cloudinit.raw")
         Path(fake.cloudinit_source).write_bytes(b"raw cloud-init fixture")
         fake.iso = iso
@@ -1311,6 +1347,56 @@ class CloudInitFlowTests(unittest.TestCase):
                 apply=True,
             )
         return work, fake, result
+
+    def _historical_create_failure(self, root, *, source=None):
+        """Reproduzir o único failure state aceito pelo recovery operacional."""
+        work = root / "work"
+        iso = root / "official.iso"
+        iso.write_bytes(b"official placeholder")
+        fake = CloudInitFakeRunner(source=source if source is not None else source_config_with_data())
+        fake.omit_cloudinit_size = True
+        fake.cloudinit_source = str(root / "cloudinit.raw")
+        Path(fake.cloudinit_source).write_bytes(b"raw cloud-init fixture")
+        fake.iso = iso
+        current_drive_guard = MODULE._validate_cloudinit_drive
+
+        def historical_drive_guard(value, **kwargs):
+            canonical = current_drive_guard(value, **kwargs)
+            if "size=4M" not in value.split(",")[1:]:
+                raise MODULE.StateError(MODULE._RECOVERY_FAILURE_MESSAGE)
+            return canonical
+
+        # Este patch representa o host histórico e deliberadamente cobre
+        # somente o create. O recovery usa o guard atual, que aceita o
+        # read-back sem a opção size quando o PVE a omite.
+        with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+            MODULE, "_check_dependencies"
+        ), mock.patch.object(
+            MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+        ), mock.patch.object(
+            MODULE, "_validate_cloudinit_drive", side_effect=historical_drive_guard
+        ):
+            with self.assertRaises(MODULE.StateError):
+                MODULE._run_create_cloudinit(
+                    source_vmid=9014,
+                    vmid=9017,
+                    name="ci-9017",
+                    bridge="vmbr0",
+                    storage="cephfs-lvm",
+                    iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                    tools_storage="cephfs",
+                    work_dir=str(work),
+                    runner=fake,
+                    pve_config_root=str(root / "pve"),
+                    apply=True,
+                )
+        state_path = work / "state.json"
+        failed = MODULE.read_state(state_path)
+        self.assertEqual(failed["phase"], "failed")
+        self.assertEqual(failed["error"]["type"], "StateError")
+        self.assertEqual(failed["error"]["message"], MODULE._RECOVERY_FAILURE_MESSAGE)
+        self.assertTrue(failed["boot_guard"]["never_started"])
+        return work, state_path, fake, failed
 
     def test_create_cloudinit_dry_run_has_no_runner_calls_and_no_json_input(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1352,6 +1438,194 @@ class CloudInitFlowTests(unittest.TestCase):
             self.assertFalse(any(call[0] == "run" and call[1][:2] == ["qm", "start"] for call in fake.calls))
             self.assertFalse(any(call[0] == "ide0" for call in fake.calls))
             self.assertNotIn("ide0", fake.configs[9014])
+
+    def test_create_cloudinit_missing_size_is_accepted_end_to_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            iso = root / "official.iso"
+            iso.write_bytes(b"official placeholder")
+            fake = CloudInitFakeRunner()
+            fake.omit_cloudinit_size = True
+            fake.cloudinit_source = str(root / "cloudinit.raw")
+            Path(fake.cloudinit_source).write_bytes(b"raw cloud-init fixture")
+            fake.iso = iso
+            patches = [
+                mock.patch.object(MODULE, "_ensure_root"),
+                mock.patch.object(MODULE, "_check_dependencies"),
+                mock.patch.object(MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256),
+            ]
+            with patches[0], patches[1], patches[2]:
+                result = MODULE._run_create_cloudinit(
+                    source_vmid=9014,
+                    vmid=9017,
+                    name="ci-9017",
+                    bridge="vmbr0",
+                    storage="cephfs-lvm",
+                    iso_volume="cephfs:iso/TrueNAS-SCALE-25.10.8.iso",
+                    tools_storage="cephfs",
+                    work_dir=str(work),
+                    runner=fake,
+                    pve_config_root=str(root / "pve"),
+                    apply=True,
+                )
+            self.assertEqual(result["result"], "cloudinit_created")
+            self.assertEqual(fake.configs[9017]["ide0"], "cephfs-lvm:vm-9017-cloudinit,media=cdrom")
+            self.assertEqual(fake.configs[9017]["boot"], "order=ide2")
+
+    def test_recover_cloudinit_create_success_is_boot_only_and_audited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, state_path, fake, failed = self._historical_create_failure(root)
+            failed_bytes = state_path.read_bytes()
+            original_error = dict(failed["error"])
+            original_failed_utc = failed["failed_utc"]
+            target_before = dict(fake.configs[9017])
+            source_before = dict(fake.configs[9014])
+            fake.calls.clear()
+
+            with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+            ):
+                result = MODULE.recover_cloudinit_create(
+                    state_path,
+                    apply=True,
+                    confirm_never_started=True,
+                    runner=fake,
+                )
+
+            self.assertEqual(result["result"], "cloudinit_create_recovered")
+            self.assertEqual(result["phase"], "cloudinit_pending")
+            recovered = MODULE.read_state(state_path)
+            self.assertEqual(recovered["phase"], "cloudinit_pending")
+            self.assertEqual(recovered["error"], original_error)
+            self.assertEqual(recovered["failed_utc"], original_failed_utc)
+            self.assertTrue(recovered["boot_guard"]["never_started"])
+            self.assertEqual(recovered["cloudinit"]["volume"], "cephfs-lvm:vm-9017-cloudinit")
+            self.assertEqual(recovered["ci_state"], recovered["cloudinit"])
+
+            backup = work / "recovery-failed-state.json"
+            self.assertEqual(backup.read_bytes(), failed_bytes)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(
+                recovered["recovery_metadata"]["original_error"], original_error
+            )
+            self.assertEqual(
+                recovered["recovery_metadata"]["original_failed_utc"], original_failed_utc
+            )
+            self.assertEqual(recovered["recovery_metadata"]["failed_snapshot"], str(backup))
+
+            boot_calls = [
+                call
+                for call in fake.calls
+                if call == ("qm_set", 9017, "--boot", "order=ide2")
+            ]
+            self.assertEqual(len(boot_calls), 1)
+            self.assertEqual(fake.configs[9017]["boot"], "order=ide2")
+            self.assertEqual(fake.configs[9017]["scsi0"], target_before["scsi0"])
+            self.assertEqual(fake.configs[9017]["scsi1"], target_before["scsi1"])
+            self.assertEqual(fake.configs[9017]["efidisk0"], target_before["efidisk0"])
+            self.assertEqual(fake.configs[9014], source_before)
+            self.assertFalse(
+                any(
+                    call[0] == "qm_set" and call[2] != "--boot"
+                    for call in fake.calls
+                )
+            )
+            self.assertFalse(
+                any(
+                    call[0] == "run"
+                    and (
+                        call[1][:2] in (["qm", "clone"], ["qm", "start"])
+                        or "export" in call[1]
+                        or "convert" in call[1]
+                    )
+                    for call in fake.calls
+                )
+            )
+
+            before_rerun = len(fake.calls)
+            with self.assertRaises(MODULE.StateError):
+                MODULE.recover_cloudinit_create(
+                    state_path,
+                    apply=True,
+                    confirm_never_started=True,
+                    runner=fake,
+                )
+            self.assertEqual(len(fake.calls), before_rerun)
+
+    def test_recover_cloudinit_create_refuses_tampering_progress_and_bad_readback(self):
+        mutations = (
+            "config_extra",
+            "identity_changed",
+            "source_changed",
+            "state_progress",
+            "never_started_false",
+            "unexpected_error",
+            "backup_exists",
+            "no_attestation",
+            "media_wrong_size",
+            "readback_wrong",
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                work, state_path, fake, _ = self._historical_create_failure(root)
+                if mutation == "config_extra":
+                    fake.configs[9017]["memory"] = "8192"
+                elif mutation == "identity_changed":
+                    fake.configs[9017]["smbios1"] = "uuid=33333333-4444-5555-6666-777777777777"
+                elif mutation == "source_changed":
+                    fake.configs[9014]["agent"] = "enabled=1"
+                elif mutation == "state_progress":
+                    state = MODULE.read_state(state_path)
+                    state["cloudinit"]["frozen"] = True
+                    state["ci_state"] = dict(state["cloudinit"])
+                    MODULE.atomic_write_json(state_path, state)
+                elif mutation == "never_started_false":
+                    state = MODULE.read_state(state_path)
+                    state["boot_guard"] = {"never_started": False, "marker": "started"}
+                    MODULE.atomic_write_json(state_path, state)
+                elif mutation == "unexpected_error":
+                    state = MODULE.read_state(state_path)
+                    state["error"] = {"type": "StateError", "message": "erro estranho"}
+                    MODULE.atomic_write_json(state_path, state)
+                elif mutation == "backup_exists":
+                    (work / "recovery-failed-state.json").write_bytes(b"keep this backup")
+                elif mutation == "media_wrong_size":
+                    fake.qemu_info = {"format": "raw", "virtual-size": 8 * 1024 * 1024}
+                elif mutation == "readback_wrong":
+                    original_qm_set = fake.qm_set
+
+                    def wrong_readback(vmid, option, value=None):
+                        original_qm_set(vmid, option, value)
+                        if option == "--boot":
+                            fake.configs[vmid]["memory"] = "8192"
+
+                    fake.qm_set = wrong_readback
+
+                before = len(fake.calls)
+                with mock.patch.object(MODULE, "_ensure_root"), mock.patch.object(
+                    MODULE, "verify_official_iso", return_value=MODULE.EXPECTED_ISO_SHA256
+                ):
+                    with self.assertRaises(MODULE.ProvisionError):
+                        MODULE.recover_cloudinit_create(
+                            state_path,
+                            apply=True,
+                            confirm_never_started=mutation != "no_attestation",
+                            runner=fake,
+                        )
+
+                boot_calls = [
+                    call
+                    for call in fake.calls[before:]
+                    if call == ("qm_set", 9017, "--boot", "order=ide2")
+                ]
+                if mutation == "readback_wrong":
+                    self.assertEqual(len(boot_calls), 1)
+                    self.assertEqual(MODULE.read_state(state_path)["phase"], "failed")
+                else:
+                    self.assertEqual(boot_calls, [])
 
     def test_prepare_cloudinit_freezes_payload_without_secret_and_read_is_read_only(self):
         with tempfile.TemporaryDirectory() as directory:
